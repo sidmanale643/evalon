@@ -1,0 +1,27 @@
+name: Bug report
+description: Report unexpected Evalon behavior.
+title: "bug: "
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: "Remove secrets, API keys, and private trace data before submitting."
+  - type: textarea
+    id: behavior
+    attributes:
+      label: What happened?
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Minimal reproduction
+      description: Include code and commands needed to reproduce the problem.
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Evalon and Python versions
+    validations:
+      required: true

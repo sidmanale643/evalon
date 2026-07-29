@@ -1,8 +1,22 @@
 # Evalon
 
+[![CI](https://github.com/sidmanale643/evalon/actions/workflows/ci.yml/badge.svg)](https://github.com/sidmanale643/evalon/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
 Evalon adds local tracing, debugging, and evaluation to Python agents. Traces
 are stored in SQLite on your machine and can be inspected in the built-in
 terminal UI.
+
+## What is in this repository?
+
+```text
+evalon/       Python package: tracing, storage, provider wrappers, evals, and TUI
+docs/         Architecture and release documentation
+.github/      CI, issue forms, dependency updates, and pull-request template
+```
+
+Evalon is intentionally local-first. It records trace data to SQLite by
+default and does not require a hosted account or service.
 
 ## First trace
 
@@ -165,3 +179,23 @@ The browser dashboard remains available when a web view is more convenient:
 ```bash
 uv run evalon-dashboard
 ```
+
+## Development
+
+Evalon supports Python 3.11 and later and uses [uv](https://docs.astral.sh/uv/).
+
+```bash
+git clone https://github.com/sidmanale643/evalon.git
+cd evalon
+uv sync --group dev
+uv run python -m compileall -q evalon
+uv build
+```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the contribution workflow,
+[docs/architecture.md](docs/architecture.md) for the data model, and
+[SECURITY.md](SECURITY.md) to report vulnerabilities privately.
+
+## License
+
+Evalon is released under the [MIT License](LICENSE).
