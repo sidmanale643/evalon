@@ -1,0 +1,22 @@
+name: support regression
+project: support-agent
+version: "1"
+description: Deterministic static checks for the example support agent
+target: agent:run_case
+dataset_file: cases.yaml
+# Fail a case if the agent hangs (seconds). Override on the CLI with
+# --timeout-seconds when needed.
+candidate_timeout_seconds: 10
+
+evaluators:
+  # Compare $.answer on the candidate to $.answer on expected_output.
+  - catalog: static.json_path_equal
+    name: answer path
+    params:
+      path: $.answer
+  - catalog: static.exact_match
+    name: full object match
+  - catalog: static.candidate_execution_without_errors
+  - catalog: static.maximum_tool_calls
+    params:
+      max: 0

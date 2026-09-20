@@ -1,0 +1,16 @@
+dataset:
+  name: support-cases
+  description: Minimal regression cases for the example support agent
+cases:
+  - case_id: refund-policy
+    input:
+      question: Can I request a refund?
+    expected_output:
+      answer: Refunds are available within 30 days.
+    tags: [refunds, p0]
+  - case_id: order-status
+    input:
+      question: Where is my order?
+    expected_output:
+      answer: Your order has been delivered.
+    tags: [orders]

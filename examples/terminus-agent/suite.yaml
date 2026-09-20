@@ -1,0 +1,38 @@
+name: terminus ordinary-agent
+project: terminus-cli
+version: "1"
+description: Runs the source Terminus ordinary-agent dataset in disposable workspaces.
+target: adapter:run_case
+dataset_file: /Users/sidmanale/Development/terminus-cli/evalon-evals/terminus/cases.yaml
+concurrency: 1
+candidate_timeout_seconds: 30
+pythonpath:
+  - .
+  - /Users/sidmanale/Development/terminus-cli
+working_directory: .
+
+evaluators:
+  - catalog: static.candidate_execution_without_errors
+  - type: python
+    name: terminus trace bridge
+    version: "1"
+    configuration:
+      callable: evaluator:trace_bridge_complete
+
+judges:
+  - name: terminus behavior judge
+    version: "1"
+    provider: openrouter
+    model: openai/gpt-4.1-mini
+    rubric: >-
+      Judge whether the final response and observed Terminus tool trace satisfy
+      the expected behavior. Treat the trace as evidence of tool order,
+      arguments, outputs, errors, and file changes. Do not infer unobserved work.
+    included_context_fields:
+      - case_input
+      - candidate_output
+      - expected_output
+      - tool_calls
+      - candidate_trace
+      - events
+      - metrics
