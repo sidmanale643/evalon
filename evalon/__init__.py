@@ -1,6 +1,7 @@
 """Public API for Evalon."""
 
-from evalon.core.client import (
+from evalon.common.errors import EvalonError, EvalonStorageError
+from evalon.observe.client import (
     EvalonClient,
     anthropic,
     current_session,
@@ -19,8 +20,7 @@ from evalon.core.client import (
     tool,
     trace,
 )
-from evalon.core.errors import EvalonError, EvalonStorageError
-from evalon.core.trace import Session, Span, Trace
+from evalon.observe.trace import Session, Span, Trace
 from evalon.storage import JsonlStorage, SqliteStorage
 
 __all__ = [
