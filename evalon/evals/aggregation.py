@@ -8,8 +8,8 @@ from enum import Enum
 from statistics import fmean
 from typing import Any
 
-from evalon.core.json import sanitize
-from evalon.evals.contracts import EvaluationResult, EvaluationStatus
+from evalon.common.json import sanitize
+from evalon.evals.models import EvaluationResult, EvaluationStatus
 
 
 class ScoreAggregation(str, Enum):

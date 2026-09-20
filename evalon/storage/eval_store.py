@@ -10,9 +10,9 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from evalon.core.errors import EvalonStorageError
-from evalon.core.json import sanitize, utc_now_iso
-from evalon.evals.contracts import (
+from evalon.common.errors import EvalonStorageError
+from evalon.common.json import sanitize, utc_now_iso
+from evalon.evals.models import (
     Dataset,
     DatasetCase,
     DatasetVersion,
@@ -24,8 +24,9 @@ from evalon.evals.contracts import (
     EvaluatorDefinition,
     EvaluatorRole,
     EvaluatorType,
+    JudgeDefinition,
 )
-from evalon.evals.schema import apply_eval_migrations
+from evalon.storage.schema import apply_eval_migrations
 
 
 def _json(value: Any) -> str:
@@ -41,6 +42,30 @@ def _loads(value: str | None, default: Any = None) -> Any:
     return json.loads(value) if value is not None else default
 
 
+def _version_sort_key(version: str) -> tuple[int, int | str]:
+    text = str(version)
+    if text.isdigit():
+        return (0, int(text))
+    return (1, text)
+
+
+def _bump_version(existing: list[str], *, preferred_base: str | None = None) -> str:
+    """Allocate the next free version among ``existing`` version strings."""
+    versions = {str(item) for item in existing}
+    numeric = [int(item) for item in versions if item.isdigit()]
+    if preferred_base is not None and str(preferred_base).isdigit():
+        return str(max([*numeric, int(preferred_base)]) + 1)
+    if preferred_base is None:
+        return str(max(numeric) + 1) if numeric else "1"
+    base = str(preferred_base)
+    suffix = 2
+    candidate = f"{base}.{suffix}"
+    while candidate in versions:
+        suffix += 1
+        candidate = f"{base}.{suffix}"
+    return candidate
+
+
 def _content_hash(value: Any) -> str:
     return hashlib.sha256(_json(value).encode("utf-8")).hexdigest()
 
@@ -48,8 +73,15 @@ def _content_hash(value: Any) -> str:
 class EvalStore:
     """Own evaluation writes without exposing writable trace operations."""
 
-    def __init__(self, path: str | Path) -> None:
-        self.path = Path(path).expanduser()
+    def __init__(self, path: str | Path | None = None) -> None:
+        # One system database under ~/.evalon by default. Candidate adapters may
+        # change cwd to isolate a run — pin durable writes to the resolved path
+        # (default or caller-selected), never to that temporary workspace.
+        from evalon.common.paths import default_db_path
+
+        self.path = (
+            Path(path).expanduser().resolve() if path is not None else default_db_path()
+        )
         self._lock = threading.RLock()
         self._initialize()
 
@@ -192,21 +224,24 @@ class EvalStore:
             prepared_cases.append((case, input_hash))
 
         content_hash = _content_hash(
-            [
-                {
-                    "case_id": case.case_id,
-                    "input": case.input,
-                    "expected_output": case.expected_output,
-                    "reference_output": case.reference_output,
-                    "tags": case.tags,
-                    "notes": case.notes,
-                    "metadata": case.metadata,
-                    "source_trace_id": case.source_trace_id,
-                    "source_project": case.source_project,
-                    "source_captured_at": case.source_captured_at,
-                }
-                for case, _ in prepared_cases
-            ]
+            {
+                "metadata": version.metadata,
+                "cases": [
+                    {
+                        "case_id": case.case_id,
+                        "input": case.input,
+                        "expected_output": case.expected_output,
+                        "reference_output": case.reference_output,
+                        "tags": case.tags,
+                        "notes": case.notes,
+                        "metadata": case.metadata,
+                        "source_trace_id": case.source_trace_id,
+                        "source_project": case.source_project,
+                        "source_captured_at": case.source_captured_at,
+                    }
+                    for case, _ in prepared_cases
+                ],
+            }
         )
 
         try:
@@ -353,6 +388,11 @@ class EvalStore:
         return self._case_from_row(row) if row is not None else None
 
     def create_suite(self, suite: EvalSuite) -> EvalSuite:
+        """Persist a new immutable suite version.
+
+        Suites are never rewritten after insert. To change evaluators, target,
+        dataset binding, or run options, call ``publish_suite_version``.
+        """
         now = utc_now_iso()
         suite.created_at = suite.created_at or now
         suite.updated_at = suite.updated_at or suite.created_at
@@ -383,11 +423,106 @@ class EvalStore:
                 for evaluator in suite.evaluators:
                     self._insert_evaluator_conn(connection, suite.id, evaluator, now)
                 connection.commit()
+        except sqlite3.IntegrityError as exc:
+            raise EvalonStorageError(
+                f"Suite {suite.project!r}/{suite.name!r} version "
+                f"{suite.version!r} already exists"
+            ) from exc
         except sqlite3.Error as exc:
             raise EvalonStorageError(
                 f"Failed to create eval suite {suite.name!r}"
             ) from exc
         return suite
+
+    def publish_suite_version(
+        self,
+        source_suite_id: str,
+        *,
+        evaluators: list[EvaluatorDefinition] | None = None,
+        target_ref: str | None = None,
+        dataset_id: str | None = None,
+        description: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        version: str | None = None,
+        judge_bindings: list[tuple[str, EvaluatorRole | str]] | None = None,
+    ) -> EvalSuite:
+        """Create a new immutable suite version derived from an existing suite.
+
+        Existing suite rows and their historical runs are left untouched.
+        """
+        source = self.get_suite(source_suite_id)
+        if source is None:
+            raise EvalonStorageError(f"Eval suite {source_suite_id!r} does not exist")
+        next_version = version or self.next_suite_version(source.project, source.name)
+        prepared_evaluators = [
+            self._clone_evaluator(item)
+            for item in (evaluators if evaluators is not None else source.evaluators)
+        ]
+        suite = self.create_suite(
+            EvalSuite(
+                name=source.name,
+                project=source.project,
+                dataset_id=dataset_id if dataset_id is not None else source.dataset_id,
+                target_ref=target_ref if target_ref is not None else source.target_ref,
+                version=str(next_version),
+                description=(
+                    description if description is not None else source.description
+                ),
+                metadata=(
+                    dict(metadata)
+                    if metadata is not None
+                    else dict(source.metadata or {})
+                ),
+                evaluators=prepared_evaluators,
+            )
+        )
+        if judge_bindings is not None:
+            self.set_suite_judge_bindings(suite.id, judge_bindings)
+        refreshed = self.get_suite(suite.id)
+        if refreshed is None:
+            raise EvalonStorageError(f"Eval suite {suite.id!r} disappeared")
+        return refreshed
+
+    def next_suite_version(self, project: str, name: str) -> str:
+        """Return the next free version string for ``project``/``name``."""
+        versions = [
+            item.version
+            for item in self.list_suites(project=project, include_archived=True)
+            if item.name == name
+        ]
+        return _bump_version(versions)
+
+    def find_suite(
+        self,
+        *,
+        project: str,
+        name: str,
+        version: str | None = None,
+    ) -> EvalSuite | None:
+        """Resolve one suite by project/name, optionally pinned to a version.
+
+        When ``version`` is omitted, returns the latest version.
+        """
+        matches = [
+            item
+            for item in self.list_suites(project=project, include_archived=True)
+            if item.name == name
+        ]
+        if not matches:
+            return None
+        if version is not None:
+            for item in matches:
+                if item.version == version:
+                    return item
+            return None
+        return max(matches, key=lambda item: _version_sort_key(item.version))
+
+    @staticmethod
+    def _clone_evaluator(evaluator: EvaluatorDefinition) -> EvaluatorDefinition:
+        payload = evaluator.to_dict()
+        payload.pop("id", None)
+        payload.pop("created_at", None)
+        return EvaluatorDefinition.from_dict(payload)
 
     def get_suite(self, suite_id: str) -> EvalSuite | None:
         with self._connect() as connection:
@@ -439,6 +574,294 @@ class EvalStore:
             if suite is not None:
                 suites.append(suite)
         return suites
+
+    def create_judge_definition(self, definition: JudgeDefinition) -> JudgeDefinition:
+        """Persist a reusable binary LLM judge definition."""
+        now = utc_now_iso()
+        definition.created_at = definition.created_at or now
+        try:
+            with self._lock, self._connect() as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                self._insert_judge_conn(connection, definition)
+                connection.commit()
+        except sqlite3.IntegrityError as exc:
+            raise EvalonStorageError(
+                f"Judge {definition.name!r} version {definition.version!r} "
+                "already exists"
+            ) from exc
+        except sqlite3.Error as exc:
+            raise EvalonStorageError(
+                f"Failed to create judge {definition.name!r}"
+            ) from exc
+        return definition
+
+    def get_judge_definition(self, judge_id: str) -> JudgeDefinition | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM judge_definitions WHERE id = ?",
+                (judge_id,),
+            ).fetchone()
+        return self._judge_from_row(row) if row is not None else None
+
+    def list_judge_definitions(
+        self, *, include_archived: bool = False
+    ) -> list[JudgeDefinition]:
+        where = "1=1" if include_archived else "archived_at IS NULL"
+        with self._connect() as connection:
+            rows = connection.execute(
+                f"""
+                SELECT * FROM judge_definitions
+                WHERE {where}
+                ORDER BY name, CAST(version AS INTEGER) DESC, version DESC, created_at DESC
+                """
+            ).fetchall()
+        return [self._judge_from_row(row) for row in rows]
+
+    def archive_judge_definition(self, judge_id: str) -> JudgeDefinition:
+        """Hide a reusable judge from future suite and run selection.
+
+        Judge definitions are retained because completed suites and runs may
+        still reference them.
+        """
+        now = utc_now_iso()
+        with self._lock, self._connect() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE judge_definitions
+                SET archived_at = COALESCE(archived_at, ?)
+                WHERE id = ?
+                """,
+                (now, judge_id),
+            )
+            connection.commit()
+        if cursor.rowcount != 1:
+            raise EvalonStorageError(f"Judge {judge_id!r} does not exist")
+        judge = self.get_judge_definition(judge_id)
+        if judge is None:
+            raise EvalonStorageError(f"Judge {judge_id!r} does not exist")
+        return judge
+
+    def create_judge_version(self, judge_id: str, **changes: Any) -> JudgeDefinition:
+        """Create a new immutable version of an existing judge.
+
+        ``changes`` may include any ``JudgeDefinition`` field except ``id`` and
+        ``created_at``. Omitted fields are copied from the source judge.
+        """
+        source = self.get_judge_definition(judge_id)
+        if source is None:
+            raise EvalonStorageError(f"Judge {judge_id!r} does not exist")
+        allowed = {
+            "name",
+            "provider",
+            "model",
+            "rubric",
+            "version",
+            "included_context_fields",
+            "temperature",
+            "timeout_seconds",
+            "base_url",
+            "max_retries",
+            "retry_delay_seconds",
+            "metadata",
+        }
+        unknown = set(changes) - allowed
+        if unknown:
+            names = ", ".join(sorted(unknown))
+            raise ValueError(f"Unknown judge version field(s): {names}")
+        payload = {
+            "name": source.name,
+            "provider": source.provider,
+            "model": source.model,
+            "rubric": source.rubric,
+            "included_context_fields": list(source.included_context_fields),
+            "temperature": source.temperature,
+            "timeout_seconds": source.timeout_seconds,
+            "base_url": source.base_url,
+            "max_retries": source.max_retries,
+            "retry_delay_seconds": source.retry_delay_seconds,
+            "metadata": dict(source.metadata),
+        }
+        payload.update(
+            {key: value for key, value in changes.items() if value is not None}
+        )
+        if "version" not in changes:
+            payload["version"] = self._next_judge_version(source.name, source.version)
+        return self.create_judge_definition(JudgeDefinition(**payload))
+
+    def bind_judge_to_suite(
+        self,
+        suite_id: str,
+        judge_definition_id: str,
+        *,
+        role: EvaluatorRole | str = EvaluatorRole.REQUIRED,
+    ) -> None:
+        resolved_role = role if isinstance(role, EvaluatorRole) else EvaluatorRole(role)
+        now = utc_now_iso()
+        with self._lock, self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            suite = connection.execute(
+                "SELECT id FROM eval_suites WHERE id = ?", (suite_id,)
+            ).fetchone()
+            judge = connection.execute(
+                "SELECT id FROM judge_definitions WHERE id = ?",
+                (judge_definition_id,),
+            ).fetchone()
+            if suite is None:
+                raise EvalonStorageError(f"Eval suite {suite_id!r} does not exist")
+            if judge is None:
+                raise EvalonStorageError(
+                    f"Judge {judge_definition_id!r} does not exist"
+                )
+            connection.execute(
+                """
+                INSERT INTO suite_judge_bindings
+                (suite_id, judge_definition_id, role, created_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(suite_id, judge_definition_id) DO UPDATE SET
+                    role = excluded.role
+                """,
+                (suite_id, judge_definition_id, resolved_role.value, now),
+            )
+            connection.execute(
+                "UPDATE eval_suites SET updated_at = ? WHERE id = ?",
+                (now, suite_id),
+            )
+            connection.commit()
+
+    def unbind_judge_from_suite(self, suite_id: str, judge_definition_id: str) -> None:
+        with self._lock, self._connect() as connection:
+            cursor = connection.execute(
+                """
+                DELETE FROM suite_judge_bindings
+                WHERE suite_id = ? AND judge_definition_id = ?
+                """,
+                (suite_id, judge_definition_id),
+            )
+            if cursor.rowcount:
+                connection.execute(
+                    "UPDATE eval_suites SET updated_at = ? WHERE id = ?",
+                    (utc_now_iso(), suite_id),
+                )
+            connection.commit()
+        if cursor.rowcount != 1:
+            raise EvalonStorageError(
+                f"Judge {judge_definition_id!r} is not bound to suite {suite_id!r}"
+            )
+
+    def replace_suite_evaluators(
+        self, suite_id: str, evaluators: list[EvaluatorDefinition]
+    ) -> EvalSuite:
+        """Replace suite-owned evaluator definition rows atomically."""
+        now = utc_now_iso()
+        with self._lock, self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            suite = connection.execute(
+                "SELECT id FROM eval_suites WHERE id = ?", (suite_id,)
+            ).fetchone()
+            if suite is None:
+                raise EvalonStorageError(f"Eval suite {suite_id!r} does not exist")
+            connection.execute(
+                "DELETE FROM evaluator_definitions WHERE suite_id = ?",
+                (suite_id,),
+            )
+            for evaluator in evaluators:
+                self._insert_evaluator_conn(connection, suite_id, evaluator, now)
+            connection.execute(
+                "UPDATE eval_suites SET updated_at = ? WHERE id = ?",
+                (now, suite_id),
+            )
+            connection.commit()
+        suite = self.get_suite(suite_id)
+        if suite is None:
+            raise EvalonStorageError(f"Eval suite {suite_id!r} does not exist")
+        return suite
+
+    def set_suite_judge_bindings(
+        self,
+        suite_id: str,
+        bindings: list[tuple[str, EvaluatorRole | str]],
+    ) -> None:
+        """Replace all judge bindings for a suite."""
+        now = utc_now_iso()
+        with self._lock, self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            suite = connection.execute(
+                "SELECT id FROM eval_suites WHERE id = ?", (suite_id,)
+            ).fetchone()
+            if suite is None:
+                raise EvalonStorageError(f"Eval suite {suite_id!r} does not exist")
+            connection.execute(
+                "DELETE FROM suite_judge_bindings WHERE suite_id = ?",
+                (suite_id,),
+            )
+            for judge_id, role in bindings:
+                resolved = (
+                    role if isinstance(role, EvaluatorRole) else EvaluatorRole(role)
+                )
+                judge = connection.execute(
+                    "SELECT id FROM judge_definitions WHERE id = ?",
+                    (judge_id,),
+                ).fetchone()
+                if judge is None:
+                    raise EvalonStorageError(f"Judge {judge_id!r} does not exist")
+                connection.execute(
+                    """
+                    INSERT INTO suite_judge_bindings
+                    (suite_id, judge_definition_id, role, created_at)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (suite_id, judge_id, resolved.value, now),
+                )
+            connection.execute(
+                "UPDATE eval_suites SET updated_at = ? WHERE id = ?",
+                (now, suite_id),
+            )
+            connection.commit()
+
+    def update_suite_target(
+        self,
+        suite_id: str,
+        *,
+        target_ref: str | None = None,
+        name: str | None = None,
+        project: str | None = None,
+        description: str | None = None,
+    ) -> EvalSuite:
+        """Update mutable suite metadata without rewriting evaluators."""
+        now = utc_now_iso()
+        suite = self.get_suite(suite_id)
+        if suite is None:
+            raise EvalonStorageError(f"Eval suite {suite_id!r} does not exist")
+        if target_ref is not None:
+            suite.target_ref = target_ref
+        if name is not None:
+            suite.name = name
+        if project is not None:
+            suite.project = project
+        if description is not None:
+            suite.description = description
+        with self._lock, self._connect() as connection:
+            connection.execute(
+                """
+                UPDATE eval_suites
+                SET name = ?, project = ?, target_ref = ?, description = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    suite.name,
+                    suite.project,
+                    suite.target_ref,
+                    suite.description,
+                    now,
+                    suite_id,
+                ),
+            )
+            connection.commit()
+        updated = self.get_suite(suite_id)
+        if updated is None:
+            raise EvalonStorageError(f"Eval suite {suite_id!r} does not exist")
+        return updated
 
     def create_run(self, run: EvalRun) -> EvalRun:
         now = utc_now_iso()
@@ -512,6 +935,9 @@ class EvalStore:
                     (run.dataset_version_id,),
                 ).fetchall()
                 cases_by_id = {row["case_id"]: row for row in case_rows}
+                evaluator_bindings = (
+                    run.target_configuration.get("evaluator_bindings") or {}
+                )
                 if not run.case_runs:
                     run.case_runs = [
                         EvalCaseRun(
@@ -543,6 +969,12 @@ class EvalStore:
 
                     existing = {result.evaluator_id for result in case_run.results}
                     for evaluator in evaluators:
+                        binding = evaluator_bindings.get(evaluator.id)
+                        if (
+                            isinstance(binding, dict)
+                            and binding.get("case_id") != case_run.case_id
+                        ):
+                            continue
                         if evaluator.id not in existing:
                             case_run.results.append(
                                 EvaluationResult(
@@ -996,7 +1428,7 @@ class EvalStore:
             """,
             (suite_id,),
         ).fetchall()
-        return [
+        evaluators = [
             EvaluatorDefinition(
                 id=row["id"],
                 name=row["name"],
@@ -1015,6 +1447,110 @@ class EvalStore:
             )
             for row in rows
         ]
+        bound_ids: set[str] = set()
+        for evaluator in evaluators:
+            config = (
+                evaluator.configuration
+                if isinstance(evaluator.configuration, dict)
+                else {}
+            )
+            judge_id = config.get("judge_definition_id")
+            if isinstance(judge_id, str) and judge_id:
+                bound_ids.add(judge_id)
+            metadata = config.get("metadata")
+            if isinstance(metadata, dict):
+                nested = metadata.get("judge_definition_id")
+                if isinstance(nested, str) and nested:
+                    bound_ids.add(nested)
+
+        binding_rows = connection.execute(
+            """
+            SELECT b.role, j.*
+            FROM suite_judge_bindings b
+            JOIN judge_definitions j ON j.id = b.judge_definition_id
+            WHERE b.suite_id = ?
+            ORDER BY b.created_at, j.name
+            """,
+            (suite_id,),
+        ).fetchall()
+        from evalon.evals.catalog import judge_definition_to_evaluator
+
+        for row in binding_rows:
+            if row["id"] in bound_ids:
+                continue
+            judge = EvalStore._judge_from_row(row)
+            role = (
+                EvaluatorRole.REQUIRED
+                if row["role"] == EvaluatorRole.REQUIRED.value
+                else EvaluatorRole.ADVISORY
+            )
+            evaluators.append(judge_definition_to_evaluator(judge, role=role))
+            bound_ids.add(judge.id)
+        return evaluators
+
+    @staticmethod
+    def _insert_judge_conn(
+        connection: sqlite3.Connection, definition: JudgeDefinition
+    ) -> None:
+        connection.execute(
+            """
+            INSERT INTO judge_definitions
+            (id, name, version, provider, model, rubric,
+             included_context_fields_json, temperature, timeout_seconds,
+             base_url, max_retries, retry_delay_seconds, metadata_json,
+             archived_at, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                definition.id,
+                definition.name,
+                definition.version,
+                definition.provider,
+                definition.model,
+                definition.rubric,
+                _json(list(definition.included_context_fields)),
+                definition.temperature,
+                definition.timeout_seconds,
+                definition.base_url,
+                definition.max_retries,
+                definition.retry_delay_seconds,
+                _json(definition.metadata),
+                definition.archived_at,
+                definition.created_at,
+            ),
+        )
+
+    @staticmethod
+    def _judge_from_row(row: sqlite3.Row) -> JudgeDefinition:
+        return JudgeDefinition(
+            id=row["id"],
+            name=row["name"],
+            version=row["version"],
+            provider=row["provider"],
+            model=row["model"],
+            rubric=row["rubric"],
+            included_context_fields=_loads(
+                row["included_context_fields_json"],
+                ["case_input", "candidate_output", "expected_output"],
+            ),
+            temperature=float(row["temperature"] or 0),
+            timeout_seconds=row["timeout_seconds"],
+            base_url=row["base_url"],
+            max_retries=int(row["max_retries"] or 0),
+            retry_delay_seconds=float(row["retry_delay_seconds"] or 0),
+            metadata=_loads(row["metadata_json"], {}),
+            created_at=row["created_at"],
+            archived_at=row["archived_at"],
+        )
+
+    def _next_judge_version(self, name: str, current: str) -> str:
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT version FROM judge_definitions WHERE name = ?",
+                (name,),
+            ).fetchall()
+        versions = [str(row["version"]) for row in rows]
+        return _bump_version(versions, preferred_base=current)
 
     @staticmethod
     def _insert_case_run_conn(
@@ -1067,111 +1603,200 @@ class EvalStore:
             "SELECT * FROM evaluator_definitions WHERE id = ?",
             (result.evaluator_id,),
         ).fetchone()
-        if definition is None:
-            raise EvalonStorageError(
-                f"Evaluator definition {result.evaluator_id!r} does not exist"
+        if definition is not None:
+            name = result.evaluator_name or definition["name"]
+            version = result.evaluator_version or definition["version"]
+            evaluator_type = (
+                result.evaluator_type.value
+                if result.evaluator_type is not None
+                else definition["evaluator_type"]
             )
-        name = result.evaluator_name or definition["name"]
-        version = result.evaluator_version or definition["version"]
-        evaluator_type = (
-            result.evaluator_type.value
-            if result.evaluator_type is not None
-            else definition["evaluator_type"]
-        )
-        required = (
-            result.required
-            if result.required is not None
-            else bool(definition["required"])
-        )
+            required = (
+                result.required
+                if result.required is not None
+                else bool(definition["required"])
+            )
+            evaluator_definition_id = result.evaluator_id
+        else:
+            # Snapshotted or binding-expanded judges may not have a suite-owned
+            # evaluator_definitions row; rely on the result payload instead.
+            if not result.evaluator_name or not result.evaluator_version:
+                raise EvalonStorageError(
+                    f"Evaluator definition {result.evaluator_id!r} does not exist"
+                )
+            if result.evaluator_type is None:
+                raise EvalonStorageError(
+                    f"Evaluator definition {result.evaluator_id!r} does not exist"
+                )
+            name = result.evaluator_name
+            version = result.evaluator_version
+            evaluator_type = result.evaluator_type.value
+            required = result.required
+            evaluator_definition_id = None
         result.evaluator_name = name
         result.evaluator_version = version
         result.evaluator_type = EvaluatorType(evaluator_type)
         result.created_at = result.created_at or now
-        connection.execute(
-            """
-            INSERT INTO evaluation_results
-            (id, eval_case_run_id, evaluator_definition_id, evaluator_name,
-             evaluator_version, evaluator_type, required, status, score,
-             passed, label, reason, evidence_json, metadata_json, error_json,
-             judge_trace_id, duration_ms, cost_usd, input_tokens,
-             output_tokens, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(eval_case_run_id, evaluator_name, evaluator_version)
-            DO UPDATE SET
-                status=excluded.status,
-                score=excluded.score,
-                passed=excluded.passed,
-                label=excluded.label,
-                reason=excluded.reason,
-                evidence_json=excluded.evidence_json,
-                metadata_json=excluded.metadata_json,
-                error_json=excluded.error_json,
-                judge_trace_id=excluded.judge_trace_id,
-                duration_ms=excluded.duration_ms,
-                cost_usd=excluded.cost_usd,
-                input_tokens=excluded.input_tokens,
-                output_tokens=excluded.output_tokens
-            """,
-            (
-                result.id,
-                result.eval_case_run_id,
-                result.evaluator_id,
-                name,
-                version,
-                evaluator_type,
-                int(required),
-                result.status.value,
-                result.score,
-                int(result.passed) if result.passed is not None else None,
-                result.label,
-                result.reason,
-                _json(result.evidence),
-                _json(result.metadata),
-                _json(result.evaluator_error)
-                if result.evaluator_error is not None
-                else None,
-                result.judge_trace_id,
-                result.duration_ms,
-                result.cost_usd,
-                result.input_tokens,
-                result.output_tokens,
-                result.created_at,
-            ),
-        )
+        judge_definition_id = result.judge_definition_id
+        if judge_definition_id is None and isinstance(result.metadata, dict):
+            nested = result.metadata.get("judge_definition_id")
+            if isinstance(nested, str):
+                judge_definition_id = nested
+                result.judge_definition_id = nested
+        columns = {
+            row[1]
+            for row in connection.execute("PRAGMA table_info(evaluation_results)")
+        }
+        has_judge_column = "judge_definition_id" in columns
+        if has_judge_column:
+            connection.execute(
+                """
+                INSERT INTO evaluation_results
+                (id, eval_case_run_id, evaluator_definition_id, evaluator_name,
+                 evaluator_version, evaluator_type, required, status, score,
+                 passed, label, reason, evidence_json, metadata_json, error_json,
+                 judge_trace_id, duration_ms, cost_usd, input_tokens,
+                 output_tokens, created_at, judge_definition_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(eval_case_run_id, evaluator_name, evaluator_version)
+                DO UPDATE SET
+                    status=excluded.status,
+                    score=excluded.score,
+                    passed=excluded.passed,
+                    label=excluded.label,
+                    reason=excluded.reason,
+                    evidence_json=excluded.evidence_json,
+                    metadata_json=excluded.metadata_json,
+                    error_json=excluded.error_json,
+                    judge_trace_id=excluded.judge_trace_id,
+                    duration_ms=excluded.duration_ms,
+                    cost_usd=excluded.cost_usd,
+                    input_tokens=excluded.input_tokens,
+                    output_tokens=excluded.output_tokens,
+                    judge_definition_id=excluded.judge_definition_id
+                """,
+                (
+                    result.id,
+                    result.eval_case_run_id,
+                    evaluator_definition_id,
+                    name,
+                    version,
+                    evaluator_type,
+                    int(required),
+                    result.status.value,
+                    result.score,
+                    int(result.passed) if result.passed is not None else None,
+                    result.label,
+                    result.reason,
+                    _json(result.evidence),
+                    _json(result.metadata),
+                    _json(result.evaluator_error)
+                    if result.evaluator_error is not None
+                    else None,
+                    result.judge_trace_id,
+                    result.duration_ms,
+                    result.cost_usd,
+                    result.input_tokens,
+                    result.output_tokens,
+                    result.created_at,
+                    judge_definition_id,
+                ),
+            )
+        else:
+            connection.execute(
+                """
+                INSERT INTO evaluation_results
+                (id, eval_case_run_id, evaluator_definition_id, evaluator_name,
+                 evaluator_version, evaluator_type, required, status, score,
+                 passed, label, reason, evidence_json, metadata_json, error_json,
+                 judge_trace_id, duration_ms, cost_usd, input_tokens,
+                 output_tokens, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(eval_case_run_id, evaluator_name, evaluator_version)
+                DO UPDATE SET
+                    status=excluded.status,
+                    score=excluded.score,
+                    passed=excluded.passed,
+                    label=excluded.label,
+                    reason=excluded.reason,
+                    evidence_json=excluded.evidence_json,
+                    metadata_json=excluded.metadata_json,
+                    error_json=excluded.error_json,
+                    judge_trace_id=excluded.judge_trace_id,
+                    duration_ms=excluded.duration_ms,
+                    cost_usd=excluded.cost_usd,
+                    input_tokens=excluded.input_tokens,
+                    output_tokens=excluded.output_tokens
+                """,
+                (
+                    result.id,
+                    result.eval_case_run_id,
+                    evaluator_definition_id,
+                    name,
+                    version,
+                    evaluator_type,
+                    int(required),
+                    result.status.value,
+                    result.score,
+                    int(result.passed) if result.passed is not None else None,
+                    result.label,
+                    result.reason,
+                    _json(result.evidence),
+                    _json(result.metadata),
+                    _json(result.evaluator_error)
+                    if result.evaluator_error is not None
+                    else None,
+                    result.judge_trace_id,
+                    result.duration_ms,
+                    result.cost_usd,
+                    result.input_tokens,
+                    result.output_tokens,
+                    result.created_at,
+                ),
+            )
 
     @staticmethod
     def _case_run_from_row(
         row: sqlite3.Row,
         result_rows: list[sqlite3.Row],
     ) -> EvalCaseRun:
-        results = [
-            EvaluationResult(
-                id=result["id"],
-                evaluator_id=result["evaluator_definition_id"],
-                evaluator_name=result["evaluator_name"],
-                evaluator_version=result["evaluator_version"],
-                evaluator_type=EvaluatorType(result["evaluator_type"]),
-                score=result["score"],
-                passed=(
-                    bool(result["passed"]) if result["passed"] is not None else None
-                ),
-                label=result["label"],
-                reason=result["reason"],
-                evidence=_loads(result["evidence_json"], []),
-                metadata=_loads(result["metadata_json"], {}),
-                evaluator_error=_loads(result["error_json"]),
-                skipped=result["status"] == EvaluationStatus.SKIPPED.value,
-                required=bool(result["required"]),
-                eval_case_run_id=result["eval_case_run_id"],
-                judge_trace_id=result["judge_trace_id"],
-                duration_ms=result["duration_ms"],
-                cost_usd=float(result["cost_usd"] or 0),
-                input_tokens=int(result["input_tokens"] or 0),
-                output_tokens=int(result["output_tokens"] or 0),
-                created_at=result["created_at"],
+        results = []
+        for result in result_rows:
+            keys = result.keys()
+            judge_definition_id = (
+                result["judge_definition_id"] if "judge_definition_id" in keys else None
             )
-            for result in result_rows
-        ]
+            evaluator_id = result["evaluator_definition_id"] or (
+                f"snapshot:{result['evaluator_name']}:{result['evaluator_version']}"
+            )
+            results.append(
+                EvaluationResult(
+                    id=result["id"],
+                    evaluator_id=evaluator_id,
+                    judge_definition_id=judge_definition_id,
+                    evaluator_name=result["evaluator_name"],
+                    evaluator_version=result["evaluator_version"],
+                    evaluator_type=EvaluatorType(result["evaluator_type"]),
+                    score=result["score"],
+                    passed=(
+                        bool(result["passed"]) if result["passed"] is not None else None
+                    ),
+                    label=result["label"],
+                    reason=result["reason"],
+                    evidence=_loads(result["evidence_json"], []),
+                    metadata=_loads(result["metadata_json"], {}),
+                    evaluator_error=_loads(result["error_json"]),
+                    skipped=result["status"] == EvaluationStatus.SKIPPED.value,
+                    required=bool(result["required"]),
+                    eval_case_run_id=result["eval_case_run_id"],
+                    judge_trace_id=result["judge_trace_id"],
+                    duration_ms=result["duration_ms"],
+                    cost_usd=float(result["cost_usd"] or 0),
+                    input_tokens=int(result["input_tokens"] or 0),
+                    output_tokens=int(result["output_tokens"] or 0),
+                    created_at=result["created_at"],
+                )
+            )
         metrics = {
             "latency_ms": float(row["latency_ms"] or 0),
             "cost_usd": float(row["candidate_cost_usd"] or 0),

@@ -6,7 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from evalon.evals.contracts import (
+from evalon.evals.models import (
     EvaluationContext,
     EvaluationResult,
     EvaluatorDefinition,

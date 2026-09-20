@@ -13,7 +13,7 @@ from dataclasses import dataclass, field, fields
 from enum import Enum
 from typing import TYPE_CHECKING, Any, ClassVar, Self
 
-from evalon.core.json import sanitize
+from evalon.common.json import sanitize
 
 if TYPE_CHECKING:
     from collections.abc import Mapping

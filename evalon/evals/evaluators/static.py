@@ -8,19 +8,34 @@ from time import perf_counter
 from typing import Any
 
 from jsonschema import Draft202012Validator
+from referencing import Registry
+from referencing.exceptions import NoSuchResource
 
-from evalon.core.json import sanitize
-from evalon.evals.contracts import (
-    EvaluationContext,
-    EvaluationResult,
-    EvaluatorDefinition,
-    EvaluatorType,
+from evalon.common.json import sanitize
+from evalon.evals.case_contract import (
+    output_path_missing,
+    resolve_output_path,
+    validate_case_assertions,
 )
 from evalon.evals.evaluators.registry import (
     StaticEvaluator,
     get_static_evaluator,
     register_static_evaluator,
 )
+from evalon.evals.models import (
+    EvaluationContext,
+    EvaluationResult,
+    EvaluatorDefinition,
+    EvaluatorType,
+)
+
+
+def _deny_schema_retrieval(uri: str) -> None:
+    """Prevent output-schema validation from retrieving any remote resource."""
+    raise NoSuchResource(ref=uri)
+
+
+_LOCAL_SCHEMA_REGISTRY = Registry(retrieve=_deny_schema_retrieval)
 
 
 def _config(config: dict[str, Any], key: str) -> Any:
@@ -130,6 +145,148 @@ def _tool_calls(context: EvaluationContext) -> list[dict[str, Any]]:
             }
         )
     return calls
+
+
+def _validate_case_contract(config: dict[str, Any]) -> None:
+    _validate_keys(config, {"type"})
+
+
+def _case_contract(
+    definition: EvaluatorDefinition, context: EvaluationContext
+) -> EvaluationResult:
+    """Evaluate all case-owned assertion clauses without network access."""
+    metadata = context.case_metadata
+    assertions = metadata.get("assertions") if isinstance(metadata, dict) else None
+    try:
+        validate_case_assertions(assertions, case_id=context.case_id)
+    except (TypeError, ValueError) as exc:
+        return _result(
+            definition,
+            passed=None,
+            label="evaluator_error",
+            reason="Case contract assertions are invalid",
+            evidence=[],
+            error={"type": type(exc).__name__, "message": str(exc)},
+        )
+
+    evidence: list[dict[str, Any]] = []
+    passed = True
+    calls = _tool_calls(context)
+    tool_names = [call.get("name") for call in calls]
+    if "required_tools" in assertions:
+        required = assertions["required_tools"]
+        missing = [tool for tool in required if tool not in tool_names]
+        clause_passed = not missing
+        evidence.append(
+            {
+                "clause": "required_tools",
+                "passed": clause_passed,
+                "required": required,
+                "actual_tools": tool_names,
+                "missing": missing,
+            }
+        )
+        passed = passed and clause_passed
+    if "forbidden_tools" in assertions:
+        forbidden = assertions["forbidden_tools"]
+        used = [tool for tool in forbidden if tool in tool_names]
+        clause_passed = not used
+        evidence.append(
+            {
+                "clause": "forbidden_tools",
+                "passed": clause_passed,
+                "forbidden": forbidden,
+                "actual_tools": tool_names,
+                "used": used,
+            }
+        )
+        passed = passed and clause_passed
+    if "max_tool_calls" in assertions:
+        maximum = assertions["max_tool_calls"]
+        clause_passed = len(calls) <= maximum
+        evidence.append(
+            {
+                "clause": "max_tool_calls",
+                "passed": clause_passed,
+                "maximum": maximum,
+                "actual": len(calls),
+                "calls": calls,
+            }
+        )
+        passed = passed and clause_passed
+
+    output = context.candidate_output
+    parse_error: str | None = None
+    if isinstance(output, str) and (
+        "output_paths" in assertions or "output_schema" in assertions
+    ):
+        try:
+            output = json.loads(output)
+        except json.JSONDecodeError as exc:
+            parse_error = str(exc)
+    if "output_paths" in assertions:
+        checks: list[dict[str, Any]] = []
+        for path, expected in assertions["output_paths"].items():
+            actual = resolve_output_path(output, path) if parse_error is None else None
+            found = parse_error is None and not output_path_missing(actual)
+            checks.append(
+                {
+                    "path": path,
+                    "passed": found and actual == expected,
+                    "expected": expected,
+                    "actual": None if not found else actual,
+                    "found": found,
+                }
+            )
+        clause_passed = all(check["passed"] for check in checks)
+        evidence.append(
+            {
+                "clause": "output_paths",
+                "passed": clause_passed,
+                "checks": checks,
+                **({"parse_error": parse_error} if parse_error else {}),
+            }
+        )
+        passed = passed and clause_passed
+    if "output_schema" in assertions:
+        if parse_error:
+            errors = [{"path": "$", "message": parse_error, "validator": "json"}]
+        else:
+            errors = [
+                {
+                    "path": "$"
+                    + "".join(
+                        f"[{part}]" if isinstance(part, int) else f".{part}"
+                        for part in error.absolute_path
+                    ),
+                    "message": error.message,
+                    "validator": error.validator,
+                }
+                for error in sorted(
+                    Draft202012Validator(
+                        assertions["output_schema"], registry=_LOCAL_SCHEMA_REGISTRY
+                    ).iter_errors(output),
+                    key=lambda item: tuple(str(part) for part in item.absolute_path),
+                )
+            ]
+        clause_passed = not errors
+        evidence.append(
+            {
+                "clause": "output_schema",
+                "passed": clause_passed,
+                "errors": errors,
+            }
+        )
+        passed = passed and clause_passed
+    return _result(
+        definition,
+        passed=passed,
+        label="case_contract",
+        reason="All case contract assertions passed"
+        if passed
+        else "One or more case contract assertions failed",
+        evidence=evidence,
+    )
 
 
 def _match_tools(context: EvaluationContext, name: str) -> list[dict[str, Any]]:
@@ -357,6 +514,7 @@ def _validate_json_path(config: dict[str, Any]) -> None:
 def _json_path_equal(
     definition: EvaluatorDefinition, context: EvaluationContext
 ) -> EvaluationResult:
+    path = definition.configuration["path"]
     value = context.candidate_output
     if isinstance(value, str):
         try:
@@ -364,11 +522,28 @@ def _json_path_equal(
         except json.JSONDecodeError:
             value = _MISSING
     actual = (
-        _json_path(value, definition.configuration["path"])
-        if value is not _MISSING
-        else _MISSING
+        _json_path(value, path) if value is not _MISSING else _MISSING
     )
-    expected = _expected(definition.configuration, context)
+    # Prefer an explicit config expected; otherwise take the same path from the
+    # case expected_output when that value is structured (agent-friendly default).
+    if "expected" in definition.configuration and definition.configuration.get(
+        "expected", "context"
+    ) != "context":
+        expected = definition.configuration["expected"]
+    else:
+        expected_root = context.expected_output
+        if isinstance(expected_root, str):
+            try:
+                expected_root = json.loads(expected_root)
+            except json.JSONDecodeError:
+                expected_root = context.expected_output
+        if isinstance(expected_root, dict | list):
+            extracted = _json_path(expected_root, path)
+            expected = (
+                extracted if extracted is not _MISSING else context.expected_output
+            )
+        else:
+            expected = context.expected_output
     ok = actual is not _MISSING and actual == expected
     return _result(
         definition,
@@ -379,7 +554,7 @@ def _json_path_equal(
         else "JSON path did not match expected value",
         evidence=[
             {
-                "path": definition.configuration["path"],
+                "path": path,
                 "actual": None if actual is _MISSING else actual,
                 "expected": expected,
                 "found": actual is not _MISSING,
@@ -513,6 +688,30 @@ def _maximum_tool_calls(
     )
 
 
+def _validate_count(config: dict[str, Any]) -> None:
+    _validate_keys(config, {"type", "count"})
+    if _number(config, "count") < 0:
+        raise ValueError("Tool call count must be non-negative")
+
+
+def _tool_call_count(
+    definition: EvaluatorDefinition, context: EvaluationContext
+) -> EvaluationResult:
+    calls = _tool_calls(context)
+    expected = _number(definition.configuration, "count")
+    actual = len(calls)
+    ok = actual == expected
+    return _result(
+        definition,
+        passed=ok,
+        label="tool_call_count",
+        reason="Tool call count matched expected value"
+        if ok
+        else "Tool call count did not match expected value",
+        evidence=[{"actual": actual, "expected": expected, "calls": calls}],
+    )
+
+
 def _metric_max(label: str, metric: str):
     def evaluate(
         definition: EvaluatorDefinition, context: EvaluationContext
@@ -605,6 +804,12 @@ def _register(name: str, validate, evaluate, description: str) -> None:
     register_static_evaluator(StaticEvaluator(name, evaluate, validate, description))
 
 
+_register(
+    "case_contract",
+    _validate_case_contract,
+    _case_contract,
+    "Case-owned deterministic tool and candidate-output assertions",
+)
 _register("exact_match", _validate_exact, _exact, "Exact candidate-output match")
 _register(
     "contains", _validate_contains, _contains, "Required candidate-output substring"
@@ -647,6 +852,12 @@ _register(
     lambda c: _validate_max(c, "tool calls"),
     _maximum_tool_calls,
     "Maximum tool calls",
+)
+_register(
+    "tool_call_count",
+    _validate_count,
+    _tool_call_count,
+    "Exact tool call count",
 )
 _register(
     "maximum_latency",

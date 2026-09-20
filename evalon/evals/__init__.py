@@ -1,79 +1,210 @@
-"""Stable public contracts for Evalon's local evaluation platform."""
+"""Stable public contracts for Evalon's local evaluation platform.
 
-from evalon.evals.aggregation import (
-    AggregationPolicy,
-    AggregationResult,
-    ScoreAggregation,
-    aggregate_case_statuses,
-    aggregate_evaluation_results,
-)
-from evalon.evals.contracts import (
-    CaseRunStatus,
-    Dataset,
-    DatasetCase,
-    DatasetVersion,
-    EvalCaseRun,
-    EvalRun,
-    EvalSuite,
-    EvaluationContext,
-    EvaluationResult,
-    EvaluationStatus,
-    EvaluatorDefinition,
-    EvaluatorRole,
-    EvaluatorType,
-    JudgeDefinition,
-    JsonValue,
-    RunStatus,
-)
-from evalon.evals.custom import (
-    evaluator,
-    execute_custom_evaluator,
-    load_evaluator,
-    run_custom_evaluator,
-)
-from evalon.evals.datasets import DatasetDiff, DatasetService, TraceCaseProposal
-from evalon.evals.evaluators import (
-    StaticEvaluator,
-    evaluate_static,
-    get_static_evaluator,
-    list_static_evaluators,
-    validate_evaluator_definition,
-)
-from evalon.evals.store import EvalStore
+Imports are resolved lazily so storage and models can load without circular
+import cycles through this package root.
+"""
+
+from __future__ import annotations
+
+from typing import Any
 
 __all__ = [
     "AggregationPolicy",
     "AggregationResult",
+    "AppliedSuite",
+    "BackgroundRun",
+    "CaseChange",
+    "CaseComparison",
     "CaseRunStatus",
+    "CatalogEntry",
     "Dataset",
     "DatasetCase",
     "DatasetDiff",
     "DatasetService",
     "DatasetVersion",
+    "DynamicEvaluation",
+    "DynamicEvaluationService",
     "EvalCaseRun",
     "EvalRun",
     "EvalStore",
     "EvalSuite",
     "EvaluationContext",
     "EvaluationResult",
+    "EvaluationRunner",
     "EvaluationStatus",
     "EvaluatorDefinition",
     "EvaluatorRole",
     "EvaluatorType",
     "JsonValue",
+    "JudgeConfig",
     "JudgeDefinition",
+    "JudgePack",
+    "ParameterSpec",
+    "ResolvedStaticCheck",
+    "RunComparison",
+    "RunOptions",
     "RunStatus",
     "ScoreAggregation",
     "StaticEvaluator",
     "TraceCaseProposal",
     "aggregate_case_statuses",
     "aggregate_evaluation_results",
+    "apply_suite_config",
+    "apply_suite_file",
+    "catalog_entry_to_dict",
+    "compare_runs",
+    "comparison_to_dict",
     "evaluate_static",
     "evaluator",
     "execute_custom_evaluator",
+    "execute_judge",
+    "export_run",
+    "export_suite_config",
+    "get_entry",
+    "get_judge_pack",
     "get_static_evaluator",
+    "judge_definition_to_evaluator",
+    "judge_pack_to_dict",
+    "list_catalog",
+    "list_judge_packs",
     "list_static_evaluators",
+    "load_callable",
     "load_evaluator",
+    "load_suite_file",
+    "materialize",
+    "resolve_case_static_checks",
+    "resolve_dataset_static_checks",
     "run_custom_evaluator",
+    "run_judge",
+    "run_to_dict",
+    "start_background_run",
+    "test_judge",
+    "validate_case_assertions",
+    "validate_case_static_checks",
+    "validate_dataset_static_checks",
     "validate_evaluator_definition",
+    "validate_generation_draft",
+    "write_suite_file",
 ]
+
+_LAZY: dict[str, tuple[str, str]] = {
+    "AggregationPolicy": ("evalon.evals.aggregation", "AggregationPolicy"),
+    "AggregationResult": ("evalon.evals.aggregation", "AggregationResult"),
+    "ScoreAggregation": ("evalon.evals.aggregation", "ScoreAggregation"),
+    "aggregate_case_statuses": ("evalon.evals.aggregation", "aggregate_case_statuses"),
+    "aggregate_evaluation_results": (
+        "evalon.evals.aggregation",
+        "aggregate_evaluation_results",
+    ),
+    "validate_case_assertions": (
+        "evalon.evals.case_contract",
+        "validate_case_assertions",
+    ),
+    "CatalogEntry": ("evalon.evals.catalog", "CatalogEntry"),
+    "JudgePack": ("evalon.evals.catalog", "JudgePack"),
+    "ParameterSpec": ("evalon.evals.catalog", "ParameterSpec"),
+    "catalog_entry_to_dict": ("evalon.evals.catalog", "catalog_entry_to_dict"),
+    "get_entry": ("evalon.evals.catalog", "get_entry"),
+    "get_judge_pack": ("evalon.evals.catalog", "get_judge_pack"),
+    "judge_definition_to_evaluator": (
+        "evalon.evals.catalog",
+        "judge_definition_to_evaluator",
+    ),
+    "judge_pack_to_dict": ("evalon.evals.catalog", "judge_pack_to_dict"),
+    "list_catalog": ("evalon.evals.catalog", "list_catalog"),
+    "list_judge_packs": ("evalon.evals.catalog", "list_judge_packs"),
+    "materialize": ("evalon.evals.catalog", "materialize"),
+    "CaseChange": ("evalon.evals.comparison", "CaseChange"),
+    "CaseComparison": ("evalon.evals.comparison", "CaseComparison"),
+    "RunComparison": ("evalon.evals.comparison", "RunComparison"),
+    "compare_runs": ("evalon.evals.comparison", "compare_runs"),
+    "comparison_to_dict": ("evalon.evals.comparison", "comparison_to_dict"),
+    "CaseRunStatus": ("evalon.evals.models", "CaseRunStatus"),
+    "Dataset": ("evalon.evals.models", "Dataset"),
+    "DatasetCase": ("evalon.evals.models", "DatasetCase"),
+    "DatasetVersion": ("evalon.evals.models", "DatasetVersion"),
+    "EvalCaseRun": ("evalon.evals.models", "EvalCaseRun"),
+    "EvalRun": ("evalon.evals.models", "EvalRun"),
+    "EvalSuite": ("evalon.evals.models", "EvalSuite"),
+    "EvaluationContext": ("evalon.evals.models", "EvaluationContext"),
+    "EvaluationResult": ("evalon.evals.models", "EvaluationResult"),
+    "EvaluationStatus": ("evalon.evals.models", "EvaluationStatus"),
+    "EvaluatorDefinition": ("evalon.evals.models", "EvaluatorDefinition"),
+    "EvaluatorRole": ("evalon.evals.models", "EvaluatorRole"),
+    "EvaluatorType": ("evalon.evals.models", "EvaluatorType"),
+    "JsonValue": ("evalon.evals.models", "JsonValue"),
+    "JudgeDefinition": ("evalon.evals.models", "JudgeDefinition"),
+    "RunStatus": ("evalon.evals.models", "RunStatus"),
+    "evaluator": ("evalon.evals.custom", "evaluator"),
+    "execute_custom_evaluator": ("evalon.evals.custom", "execute_custom_evaluator"),
+    "load_evaluator": ("evalon.evals.custom", "load_evaluator"),
+    "run_custom_evaluator": ("evalon.evals.custom", "run_custom_evaluator"),
+    "DatasetDiff": ("evalon.evals.datasets.service", "DatasetDiff"),
+    "DatasetService": ("evalon.evals.datasets.service", "DatasetService"),
+    "TraceCaseProposal": ("evalon.evals.datasets.service", "TraceCaseProposal"),
+    "DynamicEvaluation": ("evalon.evals.dynamic", "DynamicEvaluation"),
+    "DynamicEvaluationService": ("evalon.evals.dynamic", "DynamicEvaluationService"),
+    "StaticEvaluator": ("evalon.evals.evaluators", "StaticEvaluator"),
+    "evaluate_static": ("evalon.evals.evaluators", "evaluate_static"),
+    "get_static_evaluator": ("evalon.evals.evaluators", "get_static_evaluator"),
+    "list_static_evaluators": ("evalon.evals.evaluators", "list_static_evaluators"),
+    "validate_evaluator_definition": (
+        "evalon.evals.evaluators",
+        "validate_evaluator_definition",
+    ),
+    "validate_generation_draft": (
+        "evalon.evals.generation",
+        "validate_generation_draft",
+    ),
+    "JudgeConfig": ("evalon.evals.judges.service", "JudgeConfig"),
+    "execute_judge": ("evalon.evals.judges.service", "execute_judge"),
+    "run_judge": ("evalon.evals.judges.service", "run_judge"),
+    "test_judge": ("evalon.evals.judges.service", "test_judge"),
+    "export_run": ("evalon.evals.reporting", "export_run"),
+    "run_to_dict": ("evalon.evals.reporting", "run_to_dict"),
+    "BackgroundRun": ("evalon.evals.runners.runner", "BackgroundRun"),
+    "EvaluationRunner": ("evalon.evals.runners.runner", "EvaluationRunner"),
+    "RunOptions": ("evalon.evals.runners.runner", "RunOptions"),
+    "load_callable": ("evalon.evals.runners.runner", "load_callable"),
+    "start_background_run": ("evalon.evals.runners.runner", "start_background_run"),
+    "ResolvedStaticCheck": ("evalon.evals.static_checks", "ResolvedStaticCheck"),
+    "resolve_case_static_checks": (
+        "evalon.evals.static_checks",
+        "resolve_case_static_checks",
+    ),
+    "resolve_dataset_static_checks": (
+        "evalon.evals.static_checks",
+        "resolve_dataset_static_checks",
+    ),
+    "validate_case_static_checks": (
+        "evalon.evals.static_checks",
+        "validate_case_static_checks",
+    ),
+    "validate_dataset_static_checks": (
+        "evalon.evals.static_checks",
+        "validate_dataset_static_checks",
+    ),
+    "EvalStore": ("evalon.storage.eval_store", "EvalStore"),
+    "AppliedSuite": ("evalon.evals.suites.config", "AppliedSuite"),
+    "apply_suite_config": ("evalon.evals.suites.config", "apply_suite_config"),
+    "apply_suite_file": ("evalon.evals.suites.config", "apply_suite_file"),
+    "export_suite_config": ("evalon.evals.suites.config", "export_suite_config"),
+    "load_suite_file": ("evalon.evals.suites.config", "load_suite_file"),
+    "write_suite_file": ("evalon.evals.suites.config", "write_suite_file"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    target = _LAZY.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr = target
+    import importlib
+
+    value = getattr(importlib.import_module(module_name), attr)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))

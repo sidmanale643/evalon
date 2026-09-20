@@ -8,8 +8,8 @@ from collections.abc import Callable
 from time import perf_counter
 from typing import Any
 
-from evalon.core.json import sanitize
-from evalon.evals.contracts import (
+from evalon.common.json import sanitize
+from evalon.evals.models import (
     EvaluationContext,
     EvaluationResult,
     EvaluatorDefinition,
@@ -158,7 +158,16 @@ async def run_custom_evaluator(
                 "Python evaluator configuration requires callable='module:callable'"
             )
         target = load_evaluator(configured_reference)
-        value = target(context)
+        if "params" in definition.configuration:
+            params = definition.configuration["params"]
+            if not isinstance(params, dict):
+                raise TypeError(
+                    "Python evaluator configuration params must be a mapping"
+                )
+            inspect.signature(target).bind(context, params)
+            value = target(context, params)
+        else:
+            value = target(context)
         if inspect.isawaitable(value):
             value = await value
         return _normalise_result(
