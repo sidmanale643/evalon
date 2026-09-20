@@ -7,7 +7,7 @@ import math
 import sqlite3
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 from urllib.parse import quote
 
 
@@ -105,7 +105,9 @@ class TraceDetail:
 class ObservabilityStore:
     """Open an Evalon SQLite database without ever creating or mutating it."""
 
-    REQUIRED_TABLES = {"traces", "spans", "events", "metrics"}
+    REQUIRED_TABLES: ClassVar[frozenset[str]] = frozenset(
+        {"traces", "spans", "events", "metrics"}
+    )
 
     def __init__(self, path: str | Path, project: str | None = None) -> None:
         self.path = Path(path).expanduser().resolve()
@@ -183,7 +185,9 @@ class ObservabilityStore:
         for row in trace_rows:
             name = str(row["project"])
             metrics = metrics_by_project.get(name, {})
-            latencies = sorted(value for value in metrics.get("latency_ms", []) if value > 0)
+            latencies = sorted(
+                value for value in metrics.get("latency_ms", []) if value > 0
+            )
             projects.append(
                 ProjectRow(
                     name=name,
@@ -303,7 +307,9 @@ class ObservabilityStore:
             total_cost_usd=total_cost,
             total_tokens=round(total_tokens),
             latency_samples=[
-                trace.latency_ms for trace in reversed(traces[-32:]) if trace.latency_ms > 0
+                trace.latency_ms
+                for trace in reversed(traces[-32:])
+                if trace.latency_ms > 0
             ],
         )
 
@@ -315,7 +321,9 @@ class ObservabilityStore:
             if trace_row is None:
                 return None
             spans = [
-                self._decode_row(row, ("metadata_json", "input_json", "output_json", "error_json"))
+                self._decode_row(
+                    row, ("metadata_json", "input_json", "output_json", "error_json")
+                )
                 for row in connection.execute(
                     "SELECT * FROM spans WHERE trace_id = ? ORDER BY started_at, id",
                     (trace_id,),

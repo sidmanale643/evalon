@@ -1,13 +1,18 @@
-"""Evalon read-only observability TUI."""
+"""Evalon terminal observability and evaluation TUI."""
+
+# TUI action boundaries intentionally surface arbitrary provider, storage, and
+# dynamically loaded evaluator failures as user-facing notifications.
+# ruff: noqa: BLE001
 
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import math
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 from rich.console import Group
 from rich.table import Table
@@ -27,11 +32,25 @@ from textual.widgets import (
     TabPane,
 )
 
-from evalon.core.paths import default_db_path
+from evalon.common.paths import default_db_path
 from evalon.tui.dither import (
     DitherButton,
     DitherLogo,
     gradient_text,
+)
+from evalon.tui.evals import (
+    ConfigureEvaluatorsDialog,
+    ConfigureSuiteRequest,
+    DatasetSummary,
+    EvalRunSummary,
+    EvaluationWorkspaceStore,
+    JudgeSummary,
+    RunEvaluationDialog,
+    RunEvaluationRequest,
+    SuiteOption,
+    TraceCaptureDialog,
+    TraceCaptureRequest,
+    pretty_json,
 )
 from evalon.tui.store import (
     ObservabilityStore,
@@ -93,10 +112,21 @@ def _compact_number(value: float) -> str:
 
 def _status(value: str) -> Text:
     normalized = value.lower()
-    if normalized == "error":
-        return Text("● ERROR", style="bold #ff3b18")
+    if normalized in {"error", "execution_error"}:
+        return Text(
+            "● EXEC ERROR" if normalized == "execution_error" else "● ERROR",
+            style="bold #ff3b18",
+        )
+    if normalized == "evaluator_error":
+        return Text("● EVAL ERROR", style="bold #ff7a18")
+    if normalized == "failed":
+        return Text("● FAILED", style="bold #ff3b18")
     if normalized == "running":
         return Text("◉ LIVE", style="bold #ffb04a")
+    if normalized == "pending":
+        return Text("○ PENDING", style="#a8642d")
+    if normalized == "cancelled":
+        return Text("○ CANCELLED", style="#8d5426")
     return Text("● OK", style="#d9741b")
 
 
@@ -202,14 +232,10 @@ def _format_span_input(
         sections.append(f"INPUT\n{_format_polished_value(direct_input)}")
 
     previous_input = (
-        previous_llm_span.get("input")
-        if isinstance(previous_llm_span, dict)
-        else None
+        previous_llm_span.get("input") if isinstance(previous_llm_span, dict) else None
     )
     previous_messages = (
-        previous_input.get("messages")
-        if isinstance(previous_input, dict)
-        else None
+        previous_input.get("messages") if isinstance(previous_input, dict) else None
     )
     messages = _llm_request_messages(
         value.get("messages"),
@@ -275,8 +301,7 @@ def _format_polished_value(value: object, *, depth: int = 0) -> str:
             elif isinstance(item, str) and "\n" in item:
                 lines.append(f"{prefix}{label}")
                 lines.extend(
-                    f"{'  ' * (depth + 1)}{line}"
-                    for line in item.splitlines()
+                    f"{'  ' * (depth + 1)}{line}" for line in item.splitlines()
                 )
             else:
                 rendered = "—" if item is None else str(item)
@@ -304,9 +329,7 @@ def _format_tool_calls(tool_calls: object) -> str:
     sections: list[str] = []
     for index, raw_call in enumerate(tool_calls, start=1):
         if not isinstance(raw_call, dict):
-            sections.append(
-                f"TOOL CALL {index}\n{_format_polished_value(raw_call)}"
-            )
+            sections.append(f"TOOL CALL {index}\n{_format_polished_value(raw_call)}")
             continue
         function = raw_call.get("function")
         function = function if isinstance(function, dict) else raw_call
@@ -434,9 +457,7 @@ def _resolved_llm_output(
         ):
             return value
         recovered = {
-            key: item
-            for key, item in assistant_message.items()
-            if key != "role"
+            key: item for key, item in assistant_message.items() if key != "role"
         }
         if recovered:
             resolved = dict(value)
@@ -512,41 +533,6 @@ def _format_span_output(
     return _format_polished_value(semantic_fallback or response or value)
 
 
-def _following_tool_messages(
-    span: dict[str, Any],
-    following_spans: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    current_input = span.get("input")
-    current_messages = (
-        current_input.get("messages")
-        if isinstance(current_input, dict)
-        else None
-    )
-    if not isinstance(current_messages, list):
-        return []
-
-    for candidate in following_spans:
-        if str(candidate.get("kind") or "").lower() != "llm":
-            continue
-        candidate_input = candidate.get("input")
-        candidate_messages = (
-            candidate_input.get("messages")
-            if isinstance(candidate_input, dict)
-            else None
-        )
-        if (
-            not isinstance(candidate_messages, list)
-            or candidate_messages[: len(current_messages)] != current_messages
-        ):
-            return []
-        return [
-            message
-            for message in candidate_messages[len(current_messages) :]
-            if isinstance(message, dict) and message.get("role") == "tool"
-        ]
-    return []
-
-
 def _following_tool_spans(
     following_spans: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
@@ -571,7 +557,7 @@ def _parse_timestamp(value: object) -> datetime | None:
     if not value:
         return None
     try:
-        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        return datetime.fromisoformat(str(value))
     except ValueError:
         return None
 
@@ -620,8 +606,7 @@ def _event_detail(event_type: str, raw_payload: object) -> str:
         return f"{model} · {_compact_number(token_count)} tokens · {latency}"
     if event_type == "tool.call":
         return (
-            f"{payload.get('name', 'tool')} · "
-            f"{_preview(payload.get('arguments'), 36)}"
+            f"{payload.get('name', 'tool')} · {_preview(payload.get('arguments'), 36)}"
         )
     if event_type == "tool.output":
         latency = _duration(float(payload.get("latency_ms") or 0))
@@ -997,9 +982,17 @@ class EvalonApp(App[None]):
         background: #030201;
         color: #d9a069;
     }
-    #home, #dashboard, #trace-detail-view, #span-detail-view {
+    #home, #dashboard, #trace-detail-view, #trace-waterfall-view, #span-detail-view, #eval-runs-view, #datasets-view, #judges-view {
         height: 1fr;
     }
+    #top-nav {
+        height: 3;
+        padding: 0 1;
+        align: left middle;
+        background: #080401;
+        border-bottom: tall #2a1609;
+    }
+    #top-nav DitherButton { margin-right: 1; }
     #home-metric-row {
         height: 4;
         margin: 1 1 0 1;
@@ -1133,7 +1126,7 @@ class EvalonApp(App[None]):
         color: #8d5426;
         text-align: right;
     }
-    #detail-title {
+    #detail-title, #trace-waterfall-title {
         height: 2;
         margin: 1 1 0 1;
         padding: 0 1;
@@ -1141,7 +1134,7 @@ class EvalonApp(App[None]):
         background: #0b0502;
         text-style: bold;
     }
-    #detail-meta {
+    #detail-meta, #trace-waterfall-meta {
         height: 8;
         margin: 0 1;
         padding: 1;
@@ -1178,6 +1171,33 @@ class EvalonApp(App[None]):
         background: #030201;
     }
     #detail-hint {
+        width: 1fr;
+        height: 3;
+        padding: 1 0 0 1;
+        color: #8d5426;
+        text-align: right;
+    }
+    #trace-waterfall-panel {
+        height: 1fr;
+        min-height: 6;
+        margin: 1 1 0 1;
+        background: #050301;
+        border: tall #2a1609;
+    }
+    #trace-waterfall {
+        height: 1fr;
+        padding: 1;
+        color: #c78343;
+        background: #030201;
+        border: none;
+    }
+    #trace-waterfall-actions {
+        height: 4;
+        padding: 0 1;
+        align: left middle;
+        background: #030201;
+    }
+    #trace-waterfall-hint {
         width: 1fr;
         height: 3;
         padding: 1 0 0 1;
@@ -1274,9 +1294,41 @@ class EvalonApp(App[None]):
         color: #8d5426;
         text-align: right;
     }
+    .eval-toolbar {
+        height: 4;
+        margin: 1 1 0 1;
+        padding: 0 1;
+        align: left middle;
+        background: #030201;
+    }
+    .eval-table {
+        height: 1fr;
+        margin: 1;
+        background: #050301;
+        color: #c78343;
+        border: tall #2a1609;
+    }
+    .eval-table > .datatable--header {
+        background: #130904;
+        color: #ff9d42;
+        text-style: bold;
+    }
+    .eval-table > .datatable--cursor {
+        background: #3d1704;
+        color: #fff0dd;
+        text-style: bold;
+    }
+    .eval-detail {
+        height: 14;
+        margin: 0 1 1 1;
+        padding: 0 1;
+        background: #050301;
+        color: #c78343;
+        border: tall #2a1609;
+    }
     """
 
-    BINDINGS = [
+    BINDINGS: ClassVar[list[Binding]] = [
         Binding("q", "quit", "quit", show=False),
         Binding("r", "refresh_data", "refresh", show=False),
         Binding("space", "toggle_live", "live", show=False),
@@ -1286,6 +1338,20 @@ class EvalonApp(App[None]):
         Binding("2", "show_span_output", "span output", show=False),
         Binding("3", "show_span_metadata", "span metadata", show=False),
         Binding("4", "show_span_events", "span events", show=False),
+        Binding("w", "show_trace_waterfall", "trace waterfall", show=False),
+        Binding("o", "show_observability", "observability", show=False),
+        Binding("v", "show_eval_runs", "eval runs", show=False),
+        Binding("e", "evaluate_trace", "evaluate trace", show=False),
+        Binding("d", "show_datasets", "datasets", show=False),
+        Binding("j", "show_judges", "judges", show=False),
+        Binding("c", "capture_or_configure", "capture/configure", show=False),
+        Binding("x", "cancel_eval_run", "cancel run", show=False),
+        Binding("b", "compare_baseline", "baseline", show=False),
+        Binding("m", "mark_baseline", "mark baseline", show=False),
+        Binding("n", "rerun_eval", "rerun", show=False),
+        Binding("u", "run_evaluation", "run evaluation", show=False),
+        Binding("t", "open_candidate_trace", "candidate trace", show=False),
+        Binding("g", "open_judge_trace", "judge trace", show=False),
     ]
 
     def __init__(self, store: ObservabilityStore, refresh_seconds: float = 2.0) -> None:
@@ -1304,8 +1370,20 @@ class EvalonApp(App[None]):
         self.live = True
         self._trace_keys: set[str] = set()
         self._span_keys: set[str] = set()
+        self._eval_store: EvaluationWorkspaceStore | None = None
+        self._eval_run_keys: set[str] = set()
+        self._dataset_keys: set[str] = set()
+        self._judge_keys: set[str] = set()
+        self.selected_eval_run_id: str | None = None
+        self.selected_dataset_id: str | None = None
+        self.selected_judge_id: str | None = None
 
     def compose(self) -> ComposeResult:
+        with Horizontal(id="top-nav"):
+            yield DitherButton("OBSERVABILITY  o", id="nav-observability", bloom="aura")
+            yield DitherButton("EVAL RUNS  v", id="nav-eval-runs")
+            yield DitherButton("DATASETS  d", id="nav-datasets")
+            yield DitherButton("JUDGES  j", id="nav-judges")
         with Vertical(id="home"):
             yield DitherLogo(id="home-logo")
             with Horizontal(id="home-metric-row"):
@@ -1405,9 +1483,39 @@ class EvalonApp(App[None]):
                     "TRACES  esc",
                     id="detail-back-button",
                 )
+                yield DitherButton("WATERFALL  w", id="trace-waterfall-button")
+                yield DitherButton("CAPTURE CASE  c", id="capture-trace-button")
+                yield DitherButton("EVALUATE  e", id="evaluate-trace-button")
                 yield DitherButton("REFRESH  r", id="detail-refresh-button")
                 yield DitherButton("QUIT  q", id="detail-quit-button")
                 yield Static("trace inspector  //  read-only", id="detail-hint")
+        with Vertical(id="trace-waterfall-view"):
+            yield Static("TRACE WATERFALL", id="trace-waterfall-title")
+            yield Static("select a trace", id="trace-waterfall-meta")
+            with Vertical(id="trace-waterfall-panel"):
+                yield Label(" SPAN TIMING", classes="section-title")
+                yield RichLog(
+                    id="trace-waterfall",
+                    markup=False,
+                    wrap=False,
+                    min_width=1,
+                    auto_scroll=False,
+                )
+            with Horizontal(id="trace-waterfall-actions"):
+                yield DitherButton(
+                    "TRACE DETAIL  esc",
+                    id="trace-waterfall-back-button",
+                    bloom="aura",
+                )
+                yield DitherButton(
+                    "REFRESH  r",
+                    id="trace-waterfall-refresh-button",
+                )
+                yield DitherButton("QUIT  q", id="trace-waterfall-quit-button")
+                yield Static(
+                    "one row per span  //  scroll to inspect timing",
+                    id="trace-waterfall-hint",
+                )
         with Vertical(id="span-detail-view"):
             yield Static("SPAN DETAIL", id="span-detail-title")
             yield Static("select a span", id="span-detail-meta")
@@ -1415,34 +1523,36 @@ class EvalonApp(App[None]):
                 initial="span-call-tab",
                 id="span-detail-body",
             ):
-                with TabPane("CALL", id="span-call-tab"):
-                    with Horizontal(id="span-call-io"):
-                        with Vertical(id="span-input-panel"):
-                            yield Label(
-                                " INPUT",
-                                id="span-input-title",
-                                classes="section-title",
-                            )
-                            yield RichLog(
-                                id="span-input",
-                                markup=False,
-                                wrap=True,
-                                min_width=1,
-                                auto_scroll=False,
-                            )
-                        with Vertical(id="span-output-panel"):
-                            yield Label(
-                                " OUTPUT",
-                                id="span-output-title",
-                                classes="section-title",
-                            )
-                            yield RichLog(
-                                id="span-output",
-                                markup=False,
-                                wrap=True,
-                                min_width=1,
-                                auto_scroll=False,
-                            )
+                with (
+                    TabPane("CALL", id="span-call-tab"),
+                    Horizontal(id="span-call-io"),
+                ):
+                    with Vertical(id="span-input-panel"):
+                        yield Label(
+                            " INPUT",
+                            id="span-input-title",
+                            classes="section-title",
+                        )
+                        yield RichLog(
+                            id="span-input",
+                            markup=False,
+                            wrap=True,
+                            min_width=1,
+                            auto_scroll=False,
+                        )
+                    with Vertical(id="span-output-panel"):
+                        yield Label(
+                            " OUTPUT",
+                            id="span-output-title",
+                            classes="section-title",
+                        )
+                        yield RichLog(
+                            id="span-output",
+                            markup=False,
+                            wrap=True,
+                            min_width=1,
+                            auto_scroll=False,
+                        )
                 with TabPane("METADATA / ERROR", id="span-metadata-tab"):
                     yield RichLog(
                         id="span-metadata",
@@ -1468,9 +1578,85 @@ class EvalonApp(App[None]):
                 yield DitherButton("REFRESH  r", id="span-refresh-button")
                 yield DitherButton("QUIT  q", id="span-quit-button")
                 yield Static(
-                    "1 input  2 output  3 metadata  4 events  //  scroll focused pane",
+                    "1 input  2 output  3 metadata  4 raw  //  scroll focused pane",
                     id="span-detail-hint",
                 )
+        with Vertical(id="eval-runs-view"):
+            yield Static(" EVALUATION RUNS", classes="section-title")
+            with Horizontal(classes="eval-toolbar"):
+                yield DitherButton("RUN  u", id="eval-runs-start-button")
+                yield DitherButton("REFRESH  r", id="eval-runs-refresh-button")
+                yield DitherButton("CANCEL  x", id="eval-runs-cancel-button")
+                yield DitherButton("RERUN  n", id="eval-runs-rerun-button")
+                yield DitherButton(
+                    "MARK BASELINE  m", id="eval-runs-mark-baseline-button"
+                )
+                yield DitherButton("COMPARE  b", id="eval-runs-baseline-button")
+                yield DitherButton("CANDIDATE  t", id="eval-runs-candidate-button")
+                yield DitherButton("JUDGE  g", id="eval-runs-judge-button")
+                yield Static(
+                    "live refresh keeps selection  //  t candidate  g judge",
+                    id="eval-runs-hint",
+                )
+            yield DataTable(
+                id="eval-runs-table",
+                classes="eval-table",
+                cursor_type="row",
+                zebra_stripes=True,
+            )
+            yield RichLog(
+                id="eval-runs-detail",
+                classes="eval-detail",
+                markup=False,
+                wrap=True,
+                auto_scroll=False,
+            )
+        with Vertical(id="datasets-view"):
+            yield Static(" DATASETS", classes="section-title")
+            with Horizontal(classes="eval-toolbar"):
+                yield DitherButton("CONFIGURE  c", id="datasets-configure-button")
+                yield DitherButton("RUN  u", id="datasets-run-button")
+                yield DitherButton("REFRESH  r", id="datasets-refresh-button")
+                yield Static(
+                    "c configure evaluators  //  u run suite",
+                    id="datasets-hint",
+                )
+            yield DataTable(
+                id="datasets-table",
+                classes="eval-table",
+                cursor_type="row",
+                zebra_stripes=True,
+            )
+            yield RichLog(
+                id="datasets-detail",
+                classes="eval-detail",
+                markup=False,
+                wrap=True,
+                auto_scroll=False,
+            )
+        with Vertical(id="judges-view"):
+            yield Static(" JUDGES", classes="section-title")
+            with Horizontal(classes="eval-toolbar"):
+                yield DitherButton("CONFIGURE  c", id="judges-configure-button")
+                yield DitherButton("RUN  u", id="judges-run-button")
+                yield DitherButton("REFRESH  r", id="judges-refresh-button")
+                yield Static(
+                    "c configure catalog  //  u run suite",
+                    id="judges-hint",
+                )
+            yield DataTable(
+                id="judges-table",
+                classes="eval-table",
+                cursor_type="row",
+                zebra_stripes=True,
+            )
+            yield RichLog(
+                id="judges-detail",
+                classes="eval-detail",
+                markup=False,
+                wrap=True,
+                auto_scroll=False,
+            )
 
     def on_mount(self) -> None:
         project_table = self.query_one("#project-table", DataTable)
@@ -1509,6 +1695,40 @@ class EvalonApp(App[None]):
             "INPUT",
             "OUTPUT",
         )
+        self.query_one("#eval-runs-table", DataTable).add_columns(
+            "STATUS",
+            "RUN",
+            "PROJECT",
+            "CASES",
+            "PASSED",
+            "FAILED",
+            "ERRORS",
+            "SCORE",
+            "COST",
+            "BASELINE",
+            "CREATED",
+        )
+        self.query_one("#datasets-table", DataTable).add_columns(
+            "DATASET",
+            "VERSION",
+            "CASES",
+            "LAST RUN",
+            "PASS RATE",
+            "DESCRIPTION",
+            "UPDATED",
+        )
+        self.query_one("#judges-table", DataTable).add_columns(
+            "JUDGE",
+            "TYPE",
+            "ROLE",
+            "THRESHOLD",
+            "USES",
+            "FAIL RATE",
+            "AVG COST",
+            "AVG LATENCY",
+            "SUITE",
+            "PROJECT",
+        )
         self.call_after_refresh(execution_flow_table.fit_columns)
         self.set_interval(self.refresh_seconds, self._live_refresh)
         self._set_view(self.active_view)
@@ -1519,6 +1739,9 @@ class EvalonApp(App[None]):
             self.action_refresh_data(quiet=True)
 
     def action_refresh_data(self, quiet: bool = False) -> None:
+        if self.active_view in {"eval-runs", "datasets", "judges"}:
+            self._refresh_evals_view(quiet=quiet)
+            return
         if self.active_view == "home":
             self._refresh_projects(quiet=quiet)
             return
@@ -1527,6 +1750,12 @@ class EvalonApp(App[None]):
                 self._render_trace_detail(self.selected_trace_id)
                 if not quiet:
                     self.notify("trace refreshed", timeout=1.0)
+            return
+        if self.active_view == "trace-waterfall":
+            if self.selected_trace_id:
+                self._render_trace_waterfall_view(self.selected_trace_id)
+                if not quiet:
+                    self.notify("waterfall refreshed", timeout=1.0)
             return
         if self.active_view == "span-detail":
             if self.selected_trace_id and self.selected_span_id:
@@ -1548,10 +1777,377 @@ class EvalonApp(App[None]):
             self.notify("telemetry refreshed", timeout=1.0)
 
     def action_toggle_live(self) -> None:
-        if self.active_view != "dashboard":
+        if self.active_view not in {
+            "dashboard",
+            "eval-runs",
+            "datasets",
+            "judges",
+        }:
             return
         self.live = not self.live
-        self._update_live_label()
+        if self.active_view == "dashboard":
+            self._update_live_label()
+        else:
+            state = "live" if self.live else "paused"
+            self.notify(f"evaluation refresh {state}", timeout=1.0)
+
+    @property
+    def eval_store(self) -> EvaluationWorkspaceStore:
+        if self._eval_store is None:
+            self._eval_store = EvaluationWorkspaceStore(self.store.path)
+        return self._eval_store
+
+    def action_show_observability(self) -> None:
+        if self.active_view in {
+            "home",
+            "dashboard",
+            "trace-detail",
+            "trace-waterfall",
+            "span-detail",
+        }:
+            return
+        view = "dashboard" if self.store.project else "home"
+        self.active_view = view
+        self._set_view(view)
+        self.action_refresh_data(quiet=True)
+
+    def action_show_datasets(self) -> None:
+        self._open_evals_view("datasets")
+
+    def action_show_judges(self) -> None:
+        self._open_evals_view("judges")
+
+    def action_show_eval_runs(self) -> None:
+        self._open_evals_view("eval-runs")
+
+    def action_run_evaluation(self) -> None:
+        default_suite = ""
+        suites: list[SuiteOption] = []
+        try:
+            suites = self.eval_store.suites()
+            if self.active_view == "datasets" and self.selected_dataset_id:
+                default_suite = self.eval_store.suite_for_dataset(
+                    self.selected_dataset_id
+                )
+            elif self.active_view == "judges" and self.selected_judge_id:
+                judge = next(
+                    (
+                        item
+                        for item in self.eval_store.judges()
+                        if item.id == self.selected_judge_id
+                    ),
+                    None,
+                )
+                if judge is not None:
+                    default_suite = judge.suite_id
+        except Exception as error:
+            self.notify(str(error), title="suite list failed", severity="error")
+            return
+        self.push_screen(
+            RunEvaluationDialog(suites, default_suite_id=default_suite),
+            self._run_evaluation_response,
+        )
+
+    def action_configure_evaluators(self) -> None:
+        dataset_id = ""
+        dataset_name = ""
+        project = self.store.project or ""
+        suite_id = ""
+        suite_name = ""
+        target_ref = ""
+        try:
+            if self.active_view == "datasets" and self.selected_dataset_id:
+                dataset_id = self.selected_dataset_id
+                datasets = self.eval_store.datasets()
+                selected = next(
+                    (item for item in datasets if item.id == dataset_id), None
+                )
+                if selected is not None:
+                    dataset_name = selected.name
+                suite = self.eval_store.suite_details_for_dataset(dataset_id)
+                if suite is not None:
+                    suite_id = suite.id
+                    suite_name = suite.name
+                    project = suite.project or project
+                    target_ref = suite.target_ref
+            elif self.active_view == "judges" and self.selected_judge_id:
+                judge = next(
+                    (
+                        item
+                        for item in self.eval_store.judges()
+                        if item.id == self.selected_judge_id
+                    ),
+                    None,
+                )
+                if judge is not None:
+                    suite_id = judge.suite_id
+                    suite = self.eval_store.store.get_suite(suite_id)
+                    if suite is not None:
+                        dataset_id = suite.dataset_id
+                        suite_name = suite.name
+                        project = suite.project or project
+                        target_ref = suite.target_ref
+                        dataset = self.eval_store.store.get_dataset(dataset_id)
+                        if dataset is not None:
+                            dataset_name = dataset.name
+            catalog = self.eval_store.catalog()
+        except Exception as error:
+            self.notify(str(error), title="configure failed", severity="error")
+            return
+        if not dataset_id:
+            self.notify(
+                "Select a dataset (or a suite-bound judge) first.",
+                severity="warning",
+            )
+            return
+        self.push_screen(
+            ConfigureEvaluatorsDialog(
+                dataset_id=dataset_id,
+                dataset_name=dataset_name,
+                project=project,
+                suite_id=suite_id,
+                suite_name=suite_name,
+                target_ref=target_ref,
+                catalog=catalog,
+            ),
+            self._configure_evaluators_response,
+        )
+
+    def _configure_evaluators_response(
+        self,
+        request: ConfigureSuiteRequest | None,
+    ) -> None:
+        if request is None:
+            return
+        try:
+            suite = self.eval_store.configure_suite(request)
+        except Exception as error:
+            self.notify(str(error), title="configure failed", severity="error")
+            return
+        self.notify(
+            f"suite {suite.name} configured with {len(suite.evaluators)} evaluators",
+            title="evaluators saved",
+        )
+        self.action_refresh_data(quiet=True)
+        if not request.start_run:
+            return
+        run_request = RunEvaluationRequest(
+            suite_id=suite.id,
+            concurrency=request.concurrency,
+            run_name=request.run_name,
+            static_only=False,
+            confirm_paid_judges=request.confirm_paid_judges,
+        )
+        self._run_evaluation_response(run_request)
+
+    def _run_evaluation_response(
+        self,
+        request: RunEvaluationRequest | None,
+    ) -> None:
+        if request is None:
+            return
+        try:
+            background = self.eval_store.run_suite(request)
+        except Exception as error:
+            self.notify(str(error), title="evaluation start failed", severity="error")
+            return
+        self.notify(
+            f"started {background.run_id} in worker {background.pid}",
+            timeout=3.0,
+        )
+        self.selected_eval_run_id = background.run_id
+        self._open_evals_view("eval-runs")
+
+    def action_capture_or_configure(self) -> None:
+        if self.active_view in {"datasets", "judges"}:
+            self.action_configure_evaluators()
+            return
+        self.action_capture_trace()
+
+    def action_capture_trace(self) -> None:
+        if self.active_view != "trace-detail" or not self.selected_trace_id:
+            self.notify(
+                "Open a trace to capture it as a dataset case.", severity="warning"
+            )
+            return
+        try:
+            detail = self.store.trace_detail(self.selected_trace_id)
+        except Exception as error:
+            self.notify(str(error), title="trace read failed", severity="error")
+            return
+        if detail is None:
+            self.notify("Trace no longer exists.", severity="warning")
+            return
+        default_name = (
+            f"{self.store.project or detail.trace.get('project') or 'evalon'} traces"
+        )
+        warning = None
+        try:
+            warning = self.eval_store.capture_warning(
+                default_name,
+                str(detail.trace.get("id") or ""),
+                detail.trace.get("input"),
+            )
+        except Exception:
+            warning = None
+        self.push_screen(
+            TraceCaptureDialog(default_name, detail, warning=warning),
+            self._capture_trace_response,
+        )
+
+    def _capture_trace_response(self, request: TraceCaptureRequest | None) -> None:
+        if request is None or not self.selected_trace_id:
+            return
+        try:
+            detail = self.store.trace_detail(self.selected_trace_id)
+            if detail is None:
+                self.notify("Trace no longer exists.", severity="warning")
+                return
+            version = self.eval_store.capture_trace(request, detail)
+        except Exception as error:
+            self.notify(str(error), title="trace capture failed", severity="error")
+            return
+        self.notify(
+            f"captured as {request.dataset_name} v{version.version}",
+            timeout=2.5,
+        )
+        self._open_evals_view("datasets")
+
+    def action_evaluate_trace(self) -> None:
+        if self.active_view != "trace-detail" or not self.selected_trace_id:
+            self.notify(
+                "Open a trace to start a dynamic evaluation.", severity="warning"
+            )
+            return
+        try:
+            detail = self.store.trace_detail(self.selected_trace_id)
+            if detail is None:
+                self.notify("Trace no longer exists.", severity="warning")
+                return
+            project = str(detail.trace.get("project") or "unknown")
+            coroutine = self.eval_store.evaluate_trace(
+                self.selected_trace_id,
+                project,
+            )
+        except Exception as error:
+            self.notify(str(error), title="trace evaluation failed", severity="error")
+            return
+        task = asyncio.create_task(coroutine)
+        self.notify("dynamic trace evaluation started", timeout=2.0)
+        self._watch_eval_task(task, "dynamic trace evaluation")
+        self._open_evals_view("eval-runs")
+
+    def action_cancel_eval_run(self) -> None:
+        if self.active_view != "eval-runs" or not self.selected_eval_run_id:
+            self.notify("Select a running evaluation first.", severity="warning")
+            return
+        try:
+            cancelled = self.eval_store.cancel_run(self.selected_eval_run_id)
+        except Exception as error:
+            self.notify(str(error), title="cancel failed", severity="error")
+            return
+        if not cancelled:
+            self.notify(
+                "Only pending or running evaluations can be cancelled.",
+                severity="warning",
+            )
+            return
+        self.notify(
+            "cancellation requested; monitoring will update the final status",
+            timeout=2.5,
+        )
+        self._refresh_evals_view(quiet=True)
+
+    def action_rerun_eval(self) -> None:
+        if self.active_view != "eval-runs" or not self.selected_eval_run_id:
+            self.notify("Select an evaluation to rerun.", severity="warning")
+            return
+        try:
+            background = self.eval_store.rerun(self.selected_eval_run_id)
+        except Exception as error:
+            self.notify(str(error), title="rerun failed", severity="error")
+            return
+        self.notify(
+            f"rerun started {background.run_id} in worker {background.pid}",
+            timeout=3.0,
+        )
+        self.selected_eval_run_id = background.run_id
+        self._refresh_evals_view(quiet=True)
+
+    def action_open_candidate_trace(self) -> None:
+        if self.active_view != "eval-runs" or not self.selected_eval_run_id:
+            self.notify("Select an evaluation run first.", severity="warning")
+            return
+        try:
+            trace_id = self.eval_store.first_candidate_trace_id(
+                self.selected_eval_run_id
+            )
+        except Exception as error:
+            self.notify(str(error), title="trace lookup failed", severity="error")
+            return
+        if not trace_id:
+            self.notify("No candidate trace is linked to this run.", severity="warning")
+            return
+        self._open_trace_from_evals(trace_id)
+
+    def action_open_judge_trace(self) -> None:
+        if self.active_view != "eval-runs" or not self.selected_eval_run_id:
+            self.notify("Select an evaluation run first.", severity="warning")
+            return
+        try:
+            trace_id = self.eval_store.first_judge_trace_id(self.selected_eval_run_id)
+        except Exception as error:
+            self.notify(str(error), title="trace lookup failed", severity="error")
+            return
+        if not trace_id:
+            self.notify("No judge trace is linked to this run.", severity="warning")
+            return
+        self._open_trace_from_evals(trace_id)
+
+    def action_compare_baseline(self) -> None:
+        if self.active_view != "eval-runs" or not self.selected_eval_run_id:
+            self.notify(
+                "Select an evaluation to compare with its baseline.", severity="warning"
+            )
+            return
+        self._render_run_detail(self.selected_eval_run_id, compare_baseline=True)
+
+    def action_mark_baseline(self) -> None:
+        if self.active_view != "eval-runs" or not self.selected_eval_run_id:
+            self.notify("Select a completed evaluation first.", severity="warning")
+            return
+        try:
+            self.eval_store.mark_baseline(self.selected_eval_run_id)
+        except Exception as error:
+            self.notify(str(error), title="baseline failed", severity="error")
+            return
+        self.notify("suite baseline updated", timeout=2.0)
+        self._render_run_detail(self.selected_eval_run_id, compare_baseline=True)
+
+    def _watch_eval_task(self, task: object, label: str) -> None:
+        callback = getattr(task, "add_done_callback", None)
+        if not callable(callback):
+            return
+
+        def finished(completed: Any) -> None:
+            try:
+                completed.result()
+            except Exception as error:
+                self.call_after_refresh(
+                    self.notify,
+                    str(error),
+                    title=f"{label} failed",
+                    severity="error",
+                )
+                return
+            self.call_after_refresh(self._evaluation_task_finished, label)
+
+        callback(finished)
+
+    def _evaluation_task_finished(self, label: str) -> None:
+        self.notify(f"{label} finished", timeout=2.0)
+        if self.active_view == "eval-runs":
+            self._refresh_evals_view(quiet=True)
 
     def action_focus_search(self) -> None:
         if self.active_view != "dashboard":
@@ -1582,8 +2178,25 @@ class EvalonApp(App[None]):
     def action_show_span_events(self) -> None:
         self._show_span_panel("span-events-tab", "#span-events")
 
+    def action_show_trace_waterfall(self) -> None:
+        if self.active_view != "trace-detail" or not self.selected_trace_id:
+            return
+        self.active_view = "trace-waterfall"
+        self._set_view("trace-waterfall")
+        self.call_after_refresh(
+            self._render_visible_trace_waterfall,
+            self.selected_trace_id,
+        )
+
     def action_go_back(self) -> None:
+        if self.active_view in {"eval-runs", "datasets", "judges"}:
+            self.action_show_observability()
+            return
         if self.active_view == "span-detail":
+            self.active_view = "trace-detail"
+            self._set_view("trace-detail")
+            return
+        if self.active_view == "trace-waterfall":
             self.active_view = "trace-detail"
             self._set_view("trace-detail")
             return
@@ -1607,33 +2220,96 @@ class EvalonApp(App[None]):
     def filter_changed(self, event: Input.Changed) -> None:
         self._apply_filter(event.value)
 
+    @staticmethod
+    def _row_key_value(event: Any) -> str | None:
+        """Textual can fire highlight/select with no row when a table is empty or cleared."""
+        row_key = getattr(event, "row_key", None)
+        if row_key is None:
+            return None
+        value = getattr(row_key, "value", row_key)
+        if value is None:
+            return None
+        text = str(value).strip()
+        return text or None
+
     @on(DataTable.RowHighlighted, "#project-table")
     def project_highlighted(self, event: DataTable.RowHighlighted) -> None:
-        self.selected_project = str(event.row_key.value)
+        project = self._row_key_value(event)
+        if project is None:
+            return
+        self.selected_project = project
         self._update_home_metrics()
 
     @on(DataTable.RowSelected, "#project-table")
     def project_selected(self, event: DataTable.RowSelected) -> None:
-        self._open_project(str(event.row_key.value))
+        project = self._row_key_value(event)
+        if project is not None:
+            self._open_project(project)
 
     @on(DataTable.RowHighlighted, "#trace-table")
     def trace_highlighted(self, event: DataTable.RowHighlighted) -> None:
-        trace_id = str(event.row_key.value)
+        trace_id = self._row_key_value(event)
         if trace_id and trace_id != self.selected_trace_id:
             self.selected_trace_id = trace_id
             self._render_trace(trace_id)
 
     @on(DataTable.RowSelected, "#trace-table")
     def trace_selected(self, event: DataTable.RowSelected) -> None:
-        self._open_trace(str(event.row_key.value))
+        trace_id = self._row_key_value(event)
+        if trace_id is not None:
+            self._open_trace(trace_id)
 
     @on(DataTable.RowHighlighted, "#execution-flow-table")
     def span_highlighted(self, event: DataTable.RowHighlighted) -> None:
-        self.selected_span_id = str(event.row_key.value)
+        span_id = self._row_key_value(event)
+        if span_id is not None:
+            self.selected_span_id = span_id
 
     @on(DataTable.RowSelected, "#execution-flow-table")
     def span_selected(self, event: DataTable.RowSelected) -> None:
-        self._open_span(str(event.row_key.value))
+        span_id = self._row_key_value(event)
+        if span_id is not None:
+            self._open_span(span_id)
+
+    @on(DataTable.RowHighlighted, "#eval-runs-table")
+    def eval_run_highlighted(self, event: DataTable.RowHighlighted) -> None:
+        run_id = self._row_key_value(event)
+        if run_id is None:
+            return
+        self.selected_eval_run_id = run_id
+        self._render_run_detail(run_id)
+
+    @on(DataTable.RowHighlighted, "#datasets-table")
+    def dataset_highlighted(self, event: DataTable.RowHighlighted) -> None:
+        dataset_id = self._row_key_value(event)
+        if dataset_id is None:
+            return
+        self.selected_dataset_id = dataset_id
+        self._render_dataset_detail(dataset_id)
+
+    @on(DataTable.RowHighlighted, "#judges-table")
+    def judge_highlighted(self, event: DataTable.RowHighlighted) -> None:
+        judge_id = self._row_key_value(event)
+        if judge_id is None:
+            return
+        self.selected_judge_id = judge_id
+        self._render_judge_detail(judge_id)
+
+    @on(DitherButton.Pressed, "#nav-observability")
+    def observability_nav_pressed(self) -> None:
+        self.action_show_observability()
+
+    @on(DitherButton.Pressed, "#nav-eval-runs")
+    def eval_runs_nav_pressed(self) -> None:
+        self._open_evals_view("eval-runs")
+
+    @on(DitherButton.Pressed, "#nav-datasets")
+    def datasets_nav_pressed(self) -> None:
+        self.action_show_datasets()
+
+    @on(DitherButton.Pressed, "#nav-judges")
+    def judges_nav_pressed(self) -> None:
+        self.action_show_judges()
 
     @on(DitherButton.Pressed, "#refresh-button")
     def refresh_pressed(self) -> None:
@@ -1673,6 +2349,18 @@ class EvalonApp(App[None]):
     def detail_back_pressed(self) -> None:
         self.action_go_back()
 
+    @on(DitherButton.Pressed, "#trace-waterfall-button")
+    def trace_waterfall_pressed(self) -> None:
+        self.action_show_trace_waterfall()
+
+    @on(DitherButton.Pressed, "#capture-trace-button")
+    def capture_trace_pressed(self) -> None:
+        self.action_capture_trace()
+
+    @on(DitherButton.Pressed, "#evaluate-trace-button")
+    def evaluate_trace_pressed(self) -> None:
+        self.action_evaluate_trace()
+
     @on(DitherButton.Pressed, "#open-span-button")
     def open_span_pressed(self) -> None:
         if self.selected_span_id:
@@ -1684,6 +2372,18 @@ class EvalonApp(App[None]):
 
     @on(DitherButton.Pressed, "#detail-quit-button")
     def detail_quit_pressed(self) -> None:
+        self.exit()
+
+    @on(DitherButton.Pressed, "#trace-waterfall-back-button")
+    def trace_waterfall_back_pressed(self) -> None:
+        self.action_go_back()
+
+    @on(DitherButton.Pressed, "#trace-waterfall-refresh-button")
+    def trace_waterfall_refresh_pressed(self) -> None:
+        self.action_refresh_data()
+
+    @on(DitherButton.Pressed, "#trace-waterfall-quit-button")
+    def trace_waterfall_quit_pressed(self) -> None:
         self.exit()
 
     @on(DitherButton.Pressed, "#span-back-button")
@@ -1698,6 +2398,62 @@ class EvalonApp(App[None]):
     def span_quit_pressed(self) -> None:
         self.exit()
 
+    @on(DitherButton.Pressed, "#eval-runs-refresh-button")
+    def eval_runs_refresh_pressed(self) -> None:
+        self.action_refresh_data()
+
+    @on(DitherButton.Pressed, "#eval-runs-start-button")
+    def eval_runs_start_pressed(self) -> None:
+        self.action_run_evaluation()
+
+    @on(DitherButton.Pressed, "#eval-runs-cancel-button")
+    def eval_runs_cancel_pressed(self) -> None:
+        self.action_cancel_eval_run()
+
+    @on(DitherButton.Pressed, "#eval-runs-rerun-button")
+    def eval_runs_rerun_pressed(self) -> None:
+        self.action_rerun_eval()
+
+    @on(DitherButton.Pressed, "#eval-runs-baseline-button")
+    def eval_runs_baseline_pressed(self) -> None:
+        self.action_compare_baseline()
+
+    @on(DitherButton.Pressed, "#eval-runs-mark-baseline-button")
+    def eval_runs_mark_baseline_pressed(self) -> None:
+        self.action_mark_baseline()
+
+    @on(DitherButton.Pressed, "#eval-runs-candidate-button")
+    def eval_runs_candidate_pressed(self) -> None:
+        self.action_open_candidate_trace()
+
+    @on(DitherButton.Pressed, "#eval-runs-judge-button")
+    def eval_runs_judge_pressed(self) -> None:
+        self.action_open_judge_trace()
+
+    @on(DitherButton.Pressed, "#datasets-refresh-button")
+    def datasets_refresh_pressed(self) -> None:
+        self.action_refresh_data()
+
+    @on(DitherButton.Pressed, "#datasets-configure-button")
+    def datasets_configure_pressed(self) -> None:
+        self.action_configure_evaluators()
+
+    @on(DitherButton.Pressed, "#datasets-run-button")
+    def datasets_run_pressed(self) -> None:
+        self.action_run_evaluation()
+
+    @on(DitherButton.Pressed, "#judges-refresh-button")
+    def judges_refresh_pressed(self) -> None:
+        self.action_refresh_data()
+
+    @on(DitherButton.Pressed, "#judges-configure-button")
+    def judges_configure_pressed(self) -> None:
+        self.action_configure_evaluators()
+
+    @on(DitherButton.Pressed, "#judges-run-button")
+    def judges_run_pressed(self) -> None:
+        self.action_run_evaluation()
+
     def _refresh_projects(self, quiet: bool = False) -> None:
         try:
             self.project_snapshot = self.store.projects()
@@ -1708,6 +2464,397 @@ class EvalonApp(App[None]):
         self._update_home_metrics()
         if not quiet:
             self.notify("project index refreshed", timeout=1.0)
+
+    def _open_evals_view(self, view: str) -> None:
+        self.active_view = view
+        self._set_view(view)
+        self._refresh_evals_view(quiet=True)
+
+    def _refresh_evals_view(self, *, quiet: bool = False) -> None:
+        try:
+            if self.active_view == "eval-runs":
+                self._render_eval_runs(self.eval_store.runs())
+            elif self.active_view == "datasets":
+                self._render_datasets(self.eval_store.datasets())
+            elif self.active_view == "judges":
+                self._render_judges(self.eval_store.judges())
+            else:
+                return
+        except Exception as error:
+            self.notify(
+                str(error), title="evaluation store unavailable", severity="error"
+            )
+            return
+        if not quiet:
+            self.notify("evaluation data refreshed", timeout=1.0)
+
+    def _restore_table_selection(
+        self,
+        table: DataTable[object],
+        previous: str | None,
+        keys: set[str],
+        previous_scroll: Any,
+    ) -> bool:
+        if previous not in keys:
+            return False
+        table.move_cursor(
+            row=table.get_row_index(previous),
+            animate=False,
+            scroll=False,
+        )
+        self.call_after_refresh(
+            self._restore_scroll,
+            table,
+            previous_scroll.x,
+            previous_scroll.y,
+        )
+        return True
+
+    def _render_eval_runs(self, runs: list[EvalRunSummary]) -> None:
+        table = self.query_one("#eval-runs-table", DataTable)
+        previous = self.selected_eval_run_id
+        previous_scroll = table.scroll_offset
+        table.clear(columns=False)
+        self._eval_run_keys.clear()
+        for run in runs:
+            baseline = (
+                _short_id(run.baseline_run_id, 14) if run.baseline_run_id else "—"
+            )
+            score = "—" if run.aggregate_score is None else f"{run.aggregate_score:.3f}"
+            counts = run.status_counts
+            cost = run.candidate_cost_usd + run.judge_cost_usd
+            table.add_row(
+                _status(run.status),
+                run.name,
+                run.project,
+                str(run.case_count),
+                str(counts.get("passed", 0)),
+                str(counts.get("failed", 0)),
+                str(
+                    counts.get("execution_error", 0) + counts.get("evaluator_error", 0)
+                ),
+                score,
+                _cost(cost),
+                baseline,
+                _started_at(run.created_at),
+                key=run.id,
+            )
+            self._eval_run_keys.add(run.id)
+        if self._restore_table_selection(
+            table, previous, self._eval_run_keys, previous_scroll
+        ):
+            if previous:
+                self._render_run_detail(previous)
+        elif runs:
+            self.selected_eval_run_id = runs[0].id
+            self._render_run_detail(runs[0].id)
+        else:
+            self.selected_eval_run_id = None
+            self.query_one("#eval-runs-detail", RichLog).clear()
+
+    def _render_datasets(self, datasets: list[DatasetSummary]) -> None:
+        table = self.query_one("#datasets-table", DataTable)
+        previous = self.selected_dataset_id
+        previous_scroll = table.scroll_offset
+        table.clear(columns=False)
+        self._dataset_keys.clear()
+        for dataset in datasets:
+            table.add_row(
+                dataset.name,
+                str(dataset.version),
+                str(dataset.case_count),
+                _short_id(dataset.last_run_id, 14),
+                (
+                    "—"
+                    if dataset.recent_pass_rate is None
+                    else f"{dataset.recent_pass_rate:.1%}"
+                ),
+                _preview(dataset.description, 80),
+                _started_at(dataset.updated_at),
+                key=dataset.id,
+            )
+            self._dataset_keys.add(dataset.id)
+        if self._restore_table_selection(
+            table, previous, self._dataset_keys, previous_scroll
+        ):
+            if previous:
+                self._render_dataset_detail(previous)
+        elif datasets:
+            self.selected_dataset_id = datasets[0].id
+            self._render_dataset_detail(datasets[0].id)
+        else:
+            self.selected_dataset_id = None
+            self.query_one("#datasets-detail", RichLog).clear()
+
+    def _render_judges(self, judges: list[JudgeSummary]) -> None:
+        table = self.query_one("#judges-table", DataTable)
+        previous = self.selected_judge_id
+        previous_scroll = table.scroll_offset
+        table.clear(columns=False)
+        self._judge_keys.clear()
+        for judge in judges:
+            threshold = "—" if judge.threshold is None else f"{judge.threshold:.3f}"
+            table.add_row(
+                judge.name,
+                judge.evaluator_type,
+                "required" if judge.required else "advisory",
+                threshold,
+                str(judge.usage_count),
+                ("—" if judge.failure_rate is None else f"{judge.failure_rate:.1%}"),
+                _cost(judge.average_cost),
+                _duration(judge.average_latency_ms),
+                judge.suite_name,
+                judge.project,
+                key=judge.id,
+            )
+            self._judge_keys.add(judge.id)
+        if self._restore_table_selection(
+            table, previous, self._judge_keys, previous_scroll
+        ):
+            if previous:
+                self._render_judge_detail(previous)
+        elif judges:
+            self.selected_judge_id = judges[0].id
+            self._render_judge_detail(judges[0].id)
+        else:
+            self.selected_judge_id = None
+            self.query_one("#judges-detail", RichLog).clear()
+
+    def _render_run_detail(
+        self, run_id: str, *, compare_baseline: bool = False
+    ) -> None:
+        log = self.query_one("#eval-runs-detail", RichLog)
+        try:
+            run = self.eval_store.run_detail(run_id)
+        except Exception as error:
+            self._write_value(log, str(error), style="#ff3b18")
+            return
+        if run is None:
+            self._write_value(log, "evaluation no longer exists", style="#8d5426")
+            return
+        statuses: dict[str, int] = {}
+        for case_run in run.case_runs:
+            status = str(case_run.status.value)
+            statuses[status] = statuses.get(status, 0) + 1
+        score = "—" if run.aggregate_score is None else f"{run.aggregate_score:.3f}"
+        blocking = next(
+            (
+                f"{case_run.case_id} / {result.evaluator_name} / {result.status.value}"
+                for case_run in run.case_runs
+                for result in case_run.results
+                if result.status.value in {"failed", "evaluator_error"}
+                and getattr(result, "required", True)
+            ),
+            None,
+        )
+        if blocking is None:
+            blocking = next(
+                (
+                    f"{case_run.case_id} / {case_run.status.value}"
+                    for case_run in run.case_runs
+                    if case_run.status.value
+                    in {"failed", "execution_error", "evaluator_error"}
+                ),
+                "—",
+            )
+        lines = [
+            f"RUN  {run.name or run.id}",
+            f"ID  {run.id}",
+            f"STATUS  {run.status.value}    SCORE  {score}",
+            f"SUITE  {run.suite_id or '—'}    DATASET  {run.dataset_id}  /  {run.dataset_version_id}",
+            f"CASES  {len(run.case_runs)}    MONITORING  "
+            + (
+                ", ".join(f"{name}: {count}" for name, count in statuses.items())
+                or "pending"
+            ),
+            f"FIRST BLOCKING FAILURE  {blocking}",
+            f"COST  candidate ${run.candidate_cost_usd:.4f}  judge ${run.judge_cost_usd:.4f}",
+            f"STARTED  {run.started_at or '—'}    ENDED  {run.ended_at or '—'}",
+            "Keys: t candidate trace  g judge trace  n rerun failed  x cancel  m baseline  b compare",
+            "",
+            "TARGET CONFIGURATION",
+            pretty_json(run.target_configuration),
+            "",
+            "ENVIRONMENT",
+            pretty_json(run.environment),
+            "",
+            "EVALUATOR SNAPSHOT",
+            pretty_json([item.to_dict() for item in run.evaluator_snapshots]),
+            "",
+            "CASE RESULTS",
+        ]
+        for case_run in run.case_runs:
+            lines.extend(
+                [
+                    "",
+                    (
+                        f"{case_run.case_id}  /  {case_run.status.value}  /  "
+                        f"score {case_run.aggregate_score if case_run.aggregate_score is not None else '—'}"
+                    ),
+                    f"CANDIDATE TRACE  {case_run.candidate_trace_id or '—'}",
+                    f"INPUT  {_preview(case_run.case_input, 320)}",
+                    f"EXPECTED  {_preview(case_run.expected_output, 320)}",
+                    f"OUTPUT  {_preview(case_run.candidate_output, 320)}",
+                    f"METRICS  {pretty_json(case_run.metrics)}",
+                ]
+            )
+            if case_run.candidate_error:
+                lines.append(
+                    f"CANDIDATE ERROR  {pretty_json(case_run.candidate_error)}"
+                )
+            for result in case_run.results:
+                role = "required" if getattr(result, "required", True) else "advisory"
+                lines.extend(
+                    [
+                        (
+                            f"  EVALUATOR  {result.evaluator_name} v{result.evaluator_version}  /  "
+                            f"{result.evaluator_type.value if hasattr(result.evaluator_type, 'value') else result.evaluator_type}  /  "
+                            f"{role}  /  {result.status.value}  /  "
+                            f"score {result.score if result.score is not None else '—'}"
+                        ),
+                        f"  REASON  {result.reason or '—'}",
+                        f"  EVIDENCE  {pretty_json(result.evidence)}",
+                        (
+                            f"  COST  ${float(result.cost_usd or 0):.4f}    "
+                            f"DURATION  {_duration(float(result.duration_ms or 0))}"
+                        ),
+                        f"  JUDGE TRACE  {result.judge_trace_id or '—'}",
+                    ]
+                )
+                if result.evaluator_error:
+                    lines.append(
+                        f"  EVALUATOR ERROR  {pretty_json(result.evaluator_error)}"
+                    )
+        if compare_baseline:
+            lines.extend(self._baseline_comparison_lines(run))
+        self._write_value(log, "\n".join(lines), style="#c78343")
+
+    def _baseline_comparison_lines(self, run: Any) -> list[str]:
+        baseline = self.eval_store.baseline_for(run.suite_id)
+        if baseline is None and run.baseline_run_id:
+            baseline = self.eval_store.run_detail(run.baseline_run_id)
+        if baseline is None:
+            return [
+                "",
+                "BASELINE COMPARISON",
+                "No baseline is configured for this suite.",
+            ]
+        current_score = run.aggregate_score
+        baseline_score = baseline.aggregate_score
+        if current_score is None or baseline_score is None:
+            delta = "score pending"
+        else:
+            delta = f"score delta {current_score - baseline_score:+.3f}"
+        lines = [
+            "",
+            "BASELINE COMPARISON",
+            f"BASELINE  {baseline.name or baseline.id}  /  {baseline.status.value}",
+            f"CURRENT CASES  {len(run.case_runs)}  BASELINE CASES  {len(baseline.case_runs)}",
+            delta,
+        ]
+        if baseline.dataset_version_id != run.dataset_version_id:
+            lines.append(
+                "DATASET VERSIONS DIFFER  "
+                f"baseline={baseline.dataset_version_id}  "
+                f"current={run.dataset_version_id}"
+            )
+        try:
+            from evalon.evals.comparison import compare_runs
+
+            comparison = compare_runs(baseline, run)
+            lines.extend(
+                [
+                    f"PASS RATE DELTA  {comparison.pass_rate_delta:+.2%}",
+                    f"CANDIDATE COST DELTA  {comparison.candidate_cost_delta:+.4f}",
+                    f"JUDGE COST DELTA  {comparison.judge_cost_delta:+.4f}",
+                    f"CANDIDATE LATENCY DELTA  {comparison.candidate_latency_delta_ms:+.1f} ms",
+                    "",
+                    "CASE CHANGES",
+                ]
+            )
+            if comparison.regressions:
+                lines.append(
+                    "REGRESSIONS  "
+                    + ", ".join(item.case_id for item in comparison.regressions)
+                )
+            lines.extend(
+                f"{item.change.value.upper()}  {item.case_id}"
+                for item in comparison.case_comparisons
+            )
+        except (TypeError, ValueError) as error:
+            lines.append(f"Comparison unavailable: {error}")
+        return lines
+
+    def _render_dataset_detail(self, dataset_id: str) -> None:
+        log = self.query_one("#datasets-detail", RichLog)
+        try:
+            version = self.eval_store.dataset_detail(dataset_id)
+            versions = self.eval_store.dataset_versions(dataset_id)
+        except Exception as error:
+            self._write_value(log, str(error), style="#ff3b18")
+            return
+        if version is None:
+            self._write_value(log, "dataset has no published version", style="#8d5426")
+            return
+        lines = [
+            f"DATASET VERSION  {version.version}",
+            f"CASES  {len(version.cases)}",
+            f"NOTE  {version.change_note or '—'}",
+            "VERSION HISTORY  "
+            + ", ".join(
+                f"v{item.version} ({len(item.cases)} cases)" for item in versions
+            ),
+            "",
+            "Press u to run a suite bound to this dataset.",
+            "",
+        ]
+        for case in version.cases:
+            expected = "SET" if case.expected_output is not None else "UNSET"
+            reference = "SET" if case.reference_output is not None else "UNSET"
+            tags = ", ".join(case.tags) if case.tags else "—"
+            lines.extend(
+                [
+                    f"CASE  {case.case_id}    EXPECTED  {expected}    REFERENCE  {reference}",
+                    f"TAGS  {tags}",
+                    f"SOURCE TRACE  {case.source_trace_id or '—'}",
+                    f"SOURCE PROJECT  {case.source_project or '—'}    CAPTURED  {case.source_captured_at or '—'}",
+                    f"INPUT  {_preview(case.input, 240)}",
+                    f"EXPECTED  {_preview(case.expected_output, 240)}",
+                    f"NOTES  {case.notes or '—'}",
+                    "",
+                ]
+            )
+        self._write_value(log, "\n".join(lines), style="#c78343")
+
+    def _render_judge_detail(self, judge_id: str) -> None:
+        log = self.query_one("#judges-detail", RichLog)
+        judge = next(
+            (item for item in self.eval_store.judges() if item.id == judge_id), None
+        )
+        if judge is None:
+            self._write_value(log, "judge no longer exists", style="#8d5426")
+            return
+        lines = [
+            f"JUDGE  {judge.name} v{judge.version}",
+            f"TYPE  {judge.evaluator_type}    ROLE  {'required' if judge.required else 'advisory'}",
+            f"THRESHOLD  {judge.threshold if judge.threshold is not None else '—'}",
+            f"SUITE  {judge.suite_name}    PROJECT  {judge.project}",
+            f"USAGE  {judge.usage_count}    FAILURE RATE  "
+            + ("—" if judge.failure_rate is None else f"{judge.failure_rate:.1%}"),
+            (
+                f"AVERAGE COST  {_cost(judge.average_cost)}    "
+                f"AVERAGE LATENCY  {_duration(judge.average_latency_ms)}"
+            ),
+            "",
+            "CONFIGURATION AND RUBRIC",
+            pretty_json(judge.configuration),
+            "",
+            "RECENT RESULTS AND JUDGE TRACES",
+            pretty_json(judge.recent_results),
+            "",
+            "Definitions are snapshotted into each evaluation run for reproducibility.",
+        ]
+        self._write_value(log, "\n".join(lines), style="#c78343")
 
     def _update_home_metrics(self) -> None:
         project = next(
@@ -1736,8 +2883,7 @@ class EvalonApp(App[None]):
             f"{project.trace_count} traces / {project.session_count} sessions"
         )
         self.query_one("#home-metric-sessions", MetricCard).set_value(
-            f"{(1.0 - project.error_rate) * 100:.1f}% / "
-            f"{project.error_count} errors"
+            f"{(1.0 - project.error_rate) * 100:.1f}% / {project.error_count} errors"
         )
         self.query_one("#home-metric-errors", MetricCard).set_value(
             f"p50 {_duration(project.p50_latency_ms)} / "
@@ -1804,6 +2950,29 @@ class EvalonApp(App[None]):
     def _open_trace(self, trace_id: str) -> None:
         if trace_id not in self._trace_keys:
             return
+        self._open_trace_detail(trace_id)
+
+    def _open_trace_from_evals(self, trace_id: str) -> None:
+        """Open a candidate or judge trace without requiring it to be on the dashboard list."""
+        try:
+            detail = self.store.trace_detail(trace_id)
+        except Exception as error:
+            self.notify(str(error), title="trace open failed", severity="error")
+            return
+        if detail is None:
+            self.notify(
+                f"Trace {trace_id} is not in the observability store.",
+                severity="warning",
+            )
+            return
+        project = detail.trace.get("project")
+        if project and not self.store.project:
+            self.store.project = str(project)
+        self._trace_keys.add(trace_id)
+        self._open_trace_detail(trace_id)
+        self.notify(f"opened trace {_short_id(trace_id, 18)}", timeout=1.5)
+
+    def _open_trace_detail(self, trace_id: str) -> None:
         self.selected_trace_id = trace_id
         self.selected_span_id = None
         self.active_view = "trace-detail"
@@ -1826,6 +2995,14 @@ class EvalonApp(App[None]):
         """Populate the trace view after its panels have their final width."""
         if self.active_view == "trace-detail" and self.selected_trace_id == trace_id:
             self._render_trace_detail(trace_id)
+
+    def _render_visible_trace_waterfall(self, trace_id: str) -> None:
+        """Populate the waterfall after its panel has its final width."""
+        if (
+            self.active_view == "trace-waterfall"
+            and self.selected_trace_id == trace_id
+        ):
+            self._render_trace_waterfall_view(trace_id)
 
     def _render_visible_span_detail(self, trace_id: str, span_id: str) -> None:
         """Populate the span view after its panels have their final width."""
@@ -1856,11 +3033,19 @@ class EvalonApp(App[None]):
         home = self.query_one("#home", Vertical)
         dashboard = self.query_one("#dashboard", Vertical)
         trace_detail = self.query_one("#trace-detail-view", Vertical)
+        trace_waterfall = self.query_one("#trace-waterfall-view", Vertical)
         span_detail = self.query_one("#span-detail-view", Vertical)
+        eval_runs = self.query_one("#eval-runs-view", Vertical)
+        datasets = self.query_one("#datasets-view", Vertical)
+        judges = self.query_one("#judges-view", Vertical)
         home.display = view == "home"
         dashboard.display = view == "dashboard"
         trace_detail.display = view == "trace-detail"
+        trace_waterfall.display = view == "trace-waterfall"
         span_detail.display = view == "span-detail"
+        eval_runs.display = view == "eval-runs"
+        datasets.display = view == "datasets"
+        judges.display = view == "judges"
         if view == "home":
             self.query_one("#project-table", DataTable).focus()
         elif view == "dashboard":
@@ -1869,6 +3054,14 @@ class EvalonApp(App[None]):
             self.query_one("#trace-table", DataTable).focus()
         elif view == "trace-detail":
             self.query_one("#execution-flow-table", DataTable).focus()
+        elif view == "trace-waterfall":
+            self.query_one("#trace-waterfall", RichLog).focus()
+        elif view == "eval-runs":
+            self.query_one("#eval-runs-table", DataTable).focus()
+        elif view == "datasets":
+            self.query_one("#datasets-table", DataTable).focus()
+        elif view == "judges":
+            self.query_one("#judges-table", DataTable).focus()
         else:
             tabs = self.query_one("#span-detail-body", TabbedContent)
             tabs.active = "span-call-tab"
@@ -1990,9 +3183,7 @@ class EvalonApp(App[None]):
             self._update_trace_metrics(None)
             return
         self._update_trace_metrics(detail)
-        self.query_one("#trace-meta", Static).update(
-            self._trace_meta_content(detail)
-        )
+        self.query_one("#trace-meta", Static).update(self._trace_meta_content(detail))
         self._render_events_to(detail, self.query_one("#events", RichLog))
 
     def _render_trace_detail(self, trace_id: str) -> None:
@@ -2026,9 +3217,7 @@ class EvalonApp(App[None]):
         self._span_keys.clear()
         origin = _parse_timestamp(detail.trace.get("started_at"))
         spans_by_id = {
-            str(span.get("id")): span
-            for span in detail.spans
-            if span.get("id")
+            str(span.get("id")): span for span in detail.spans if span.get("id")
         }
         for index, span in enumerate(detail.spans):
             span_id = str(span.get("id") or "")
@@ -2085,6 +3274,37 @@ class EvalonApp(App[None]):
             self.selected_span_id = str(detail.spans[0].get("id") or "")
         else:
             self.selected_span_id = None
+
+    def _render_trace_waterfall_view(self, trace_id: str) -> None:
+        try:
+            detail = self.store.trace_detail(trace_id)
+        except Exception as error:
+            self.notify(str(error), severity="error")
+            return
+        if detail is None:
+            self.notify("trace no longer exists", severity="warning")
+            self.action_go_back()
+            return
+
+        trace = detail.trace
+        title = Text()
+        title.append(" TRACE WATERFALL // ", style="#8d5426")
+        title.append(str(trace.get("name") or trace_id), style="bold #ffb04a")
+        title.append("  ")
+        title.append(_short_id(trace_id, 42), style="#a8642d")
+        self.query_one("#trace-waterfall-title", Static).update(title)
+        self.query_one("#trace-waterfall-meta", Static).update(
+            self._trace_meta_content(detail, include_io=False)
+        )
+
+        log = self.query_one("#trace-waterfall", RichLog)
+        if log.scrollable_content_region.width <= 1:
+            self.call_after_refresh(
+                self._render_visible_trace_waterfall,
+                trace_id,
+            )
+            return
+        self._render_trace_waterfall(detail)
 
     def _render_span_detail(self, trace_id: str, span_id: str) -> None:
         try:
@@ -2310,6 +3530,90 @@ class EvalonApp(App[None]):
             previous_scroll.y,
         )
 
+    def _render_trace_waterfall(self, detail: TraceDetail) -> None:
+        """Render every span as a scaled, color-coded timing chart."""
+        log = self.query_one("#trace-waterfall", RichLog)
+        previous_scroll = log.scroll_offset
+        log.clear()
+        if not detail.spans:
+            log.write(Text("no spans recorded for this trace", style="#6f3e1c"))
+            return
+
+        timestamps = [
+            timestamp
+            for span in detail.spans
+            if (timestamp := _parse_timestamp(span.get("started_at"))) is not None
+        ]
+        origin = _parse_timestamp(detail.trace.get("started_at")) or (
+            min(timestamps) if timestamps else None
+        )
+        if origin is None:
+            log.write(
+                Text("timing data is unavailable for this trace", style="#6f3e1c")
+            )
+            return
+
+        def interval(span: dict[str, Any]) -> tuple[float, float]:
+            started = _parse_timestamp(span.get("started_at")) or origin
+            offset_ms = max(0.0, (started - origin).total_seconds() * 1_000)
+            duration_ms = max(0.0, float(span.get("latency_ms") or 0))
+            ended = _parse_timestamp(span.get("ended_at"))
+            if ended is not None:
+                duration_ms = max(
+                    duration_ms,
+                    (ended - started).total_seconds() * 1_000,
+                )
+            return offset_ms, duration_ms
+
+        intervals = [interval(span) for span in detail.spans]
+        total_ms = max(
+            1.0,
+            max(offset + duration for offset, duration in intervals),
+        )
+        width = max(12, min(72, log.scrollable_content_region.width - 37))
+        title = Text()
+        title.append("TRACE WATERFALL", style="bold #ffb04a")
+        title.append("  each bar is one span; position is start time", style="#8d5426")
+        log.write(title)
+        scale = Text()
+        scale.append(" " * 35, style="#6f3e1c")
+        scale.append("0", style="#8d5426")
+        scale.append("─" * max(1, width - 12), style="#6f3e1c")
+        scale.append(_duration(total_ms), style="#8d5426")
+        log.write(scale)
+
+        styles = {
+            "llm": "bold #ffb04a",
+            "tool": "bold #42b9ff",
+            "custom": "bold #d974e8",
+        }
+        for span, (offset_ms, duration_ms) in zip(
+            detail.spans,
+            intervals,
+            strict=True,
+        ):
+            kind = str(span.get("kind") or "custom").lower()
+            style = styles.get(kind, "bold #62d6a6")
+            offset = min(width - 1, round((offset_ms / total_ms) * (width - 1)))
+            bar_width = max(1, round((duration_ms / total_ms) * width))
+            bar_width = min(bar_width, width - offset)
+            name = _short_id(span.get("name") or span.get("id") or "span", 20)
+            row = Text()
+            row.append(f"{name:<20} ", style="#d28a48")
+            row.append(f"+{offset_ms / 1_000:6.3f}s ", style="#8d5426")
+            row.append(" " * offset)
+            row.append("█" * bar_width, style=style)
+            row.append(f"  {_duration(duration_ms)}", style="#c78343")
+            log.write(row)
+
+        log.write(Text("◆ LLM   ■ TOOL   ● CUSTOM", style="#8d5426"))
+        self.call_after_refresh(
+            self._restore_scroll,
+            log,
+            previous_scroll.x,
+            previous_scroll.y,
+        )
+
     def _write_value(self, log: RichLog, value: object, *, style: str) -> None:
         previous_scroll = log.scroll_offset
         log.clear()
@@ -2432,13 +3736,16 @@ class EvalonApp(App[None]):
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="evalon",
-        description="Read-only terminal observability for local Evalon traces.",
+        description="Terminal observability and evaluation for local Evalon data.",
     )
     parser.add_argument(
         "database",
         nargs="?",
         default=default_db_path(),
-        help="Evalon SQLite database (default: EVALON_DB or ~/.evalon/evalon-runs.sqlite)",
+        help=(
+            "SQLite database path. Default: the single system DB at "
+            "EVALON_DB or ~/.evalon/evalon-runs.sqlite"
+        ),
     )
     parser.add_argument("--project", help="show one project only")
     parser.add_argument(

@@ -7,8 +7,6 @@ so this module maps those ideas to Unicode density cells and true-color ramps.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
-
 from rich.style import Style
 from rich.text import Text
 from textual.widgets import Button, Static
@@ -25,8 +23,6 @@ BAYER4: tuple[tuple[float, ...], ...] = tuple(
 
 ORANGE = (255, 122, 24)
 ORANGE_HOT = (255, 176, 74)
-BLACK = (3, 2, 1)
-_CELLS = (" ", "░", "▒", "▓", "█")
 _LOGO_GLYPHS: dict[str, tuple[str, ...]] = {
     "E": (
         "11111",
@@ -116,19 +112,6 @@ def gradient_text(
     return output
 
 
-def dither_line(width: int, density: float, row: int) -> Text:
-    """Paint one ordered-dither row using the kit's Bayer thresholds."""
-    output = Text()
-    density = max(0.0, min(1.0, density))
-    for column in range(max(0, width)):
-        threshold = BAYER4[row & 3][column & 3]
-        lit = density > threshold
-        tier = min(4, max(0, round(density * 4))) if lit else max(0, round(density * 2))
-        color = _mix(BLACK, ORANGE, 0.22 + density * (0.78 if lit else 0.34))
-        output.append(_CELLS[tier], style=Style(color=_hex(color)))
-    return output
-
-
 class DitherLogo(Static):
     """Large Bayer-dithered Evalon wordmark for the project index."""
 
@@ -191,74 +174,6 @@ class DitherLogo(Static):
         label.append_text(gradient_text(subtitle))
         lines.append(label)
         return Text("\n").join(lines)
-
-
-class DitherArea(Static):
-    """Small orange area chart with a dithered fill and terminal bloom."""
-
-    DEFAULT_CSS = """
-    DitherArea {
-        height: 7;
-        background: #050301;
-        color: #ff7a18;
-        border: tall #2a1609;
-        padding: 0 1;
-    }
-    """
-
-    def __init__(self, values: Iterable[float] = (), **kwargs: object) -> None:
-        super().__init__(**kwargs)
-        self._values = list(values)
-
-    def set_values(self, values: Iterable[float]) -> None:
-        self._values = list(values)
-        self.refresh()
-
-    def render(self) -> Text:
-        width = max(8, self.size.width - 4)
-        height = max(2, self.size.height - 2)
-        values = self._resample(self._values, width)
-        ceiling = max(values, default=0.0)
-        if ceiling <= 0:
-            return Text("no latency samples", style="#69401f")
-
-        output = Text()
-        for row in range(height):
-            y = 1.0 - row / max(1, height - 1)
-            for column, value in enumerate(values):
-                level = value / ceiling
-                if abs(level - y) < 0.12:
-                    output.append("▀", style=Style(color="#ffb04a", bold=True))
-                    continue
-                density = max(0.0, min(1.0, (level - y) * 1.8))
-                threshold = BAYER4[row & 3][column & 3]
-                if density > threshold:
-                    color = _mix((65, 24, 4), ORANGE, 0.35 + density * 0.65)
-                    output.append(_CELLS[min(4, 1 + round(density * 3))], style=_hex(color))
-                elif level > y:
-                    output.append("·", style="#5a2708")
-                else:
-                    output.append(" ")
-            if row < height - 1:
-                output.append("\n")
-        return output
-
-    @staticmethod
-    def _resample(values: list[float], width: int) -> list[float]:
-        if not values:
-            return [0.0] * width
-        if len(values) == 1:
-            return values * width
-        result: list[float] = []
-        last = len(values) - 1
-        for column in range(width):
-            position = (column / max(1, width - 1)) * last
-            left = int(position)
-            fraction = position - left
-            a = values[left]
-            b = values[min(left + 1, last)]
-            result.append(a + (b - a) * fraction)
-        return result
 
 
 class DitherButton(Button):
